@@ -4,7 +4,7 @@
 
 Sorts the apps of an Android phone with plain-language advice, takes out the ones you do not want while keeping a way
 back, and installs APKs in batches. The phone is plugged in over USB and driven through `adb`, without root.
-Runs on Linux and Windows; tested mostly on Xiaomi phones.
+Runs on Linux, Windows and macOS; tested mostly on Xiaomi phones.
 
 In English or French: it follows the system language, and can be changed in Settings or with `--lang en|fr`.
 Comments in the source code are in French.
@@ -67,10 +67,26 @@ version. Without a journal, apps can still be restored one by one, from the “D
     droiddiag --install FOLDER        installs the APKs of a folder, compares first
     droiddiag --help
 
+## Install
+
+`adb` is needed, and is not included:
+
+| system        | adb                                             | droiddiag, from the Releases page                    |
+|---------------|-------------------------------------------------|------------------------------------------------------|
+| Windows       | `winget install Google.PlatformTools`           | the two `.exe` files, nothing to install             |
+| Debian/Ubuntu | installed along with the packages               | `sudo apt install ./droiddiag*.deb`                  |
+| macOS         | `brew install --cask android-platform-tools`    | `tar xzf droiddiag-*-macos.tar.gz` (Intel and Apple) |
+
+The programs are not signed. On macOS, if the system blocks them after a download:
+`xattr -d com.apple.quarantine droiddiag droiddiag-gui`.
+
 ## Build and test
 
     cargo build --release
     cargo test                        fake phone: droiddiag/tests/faux-adb.sh
+
+GitHub builds and tests every change (`.github/workflows/build.yml`). A `v1.2.3` tag, equal to the version in both
+`Cargo.toml` files, also prepares a draft release with all the files.
 
 `adb` is looked for next to the program, then in the system. On Linux, the
 `android-sdk-platform-tools-common` package gives USB access without root.

@@ -56,7 +56,32 @@ fn system() -> &'static str {
 
 #[cfg(not(windows))]
 fn system() -> &'static str {
+    // macOS : la langue est dans les réglages, `LANG` peut manquer ou dire autre chose
+    if cfg!(target_os = "macos")
+        && let Ok(o) = std::process::Command::new("/usr/bin/defaults").args(["read", "-g", "AppleLanguages"]).output()
+        && let Some(l) = first_language(&String::from_utf8_lossy(&o.stdout))
+    {
+        return if l.starts_with("fr") { "fr" } else { "en" };
+    }
     let var = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
     let l = var("LC_ALL").or_else(|| var("LC_MESSAGES")).or_else(|| var("LANG")).unwrap_or_default();
     if l.starts_with("fr") { "fr" } else { "en" }
+}
+
+/// Première langue de la liste écrite par `defaults` : « ( "fr-FR", "en-FR" ) », une par ligne.
+#[cfg(not(windows))]
+fn first_language(t: &str) -> Option<&str> {
+    t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).find(|w| !w.is_empty())
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::first_language;
+
+    #[test]
+    fn langue_de_macos() {
+        assert_eq!(first_language("(\n    \"fr-FR\",\n    \"en-FR\"\n)\n"), Some("fr-FR"));
+        assert_eq!(first_language("(\n    en,\n    fr\n)\n"), Some("en"));
+        assert_eq!(first_language("(\n)\n"), None);
+    }
 }

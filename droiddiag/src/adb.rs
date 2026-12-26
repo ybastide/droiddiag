@@ -60,6 +60,8 @@ impl Adb {
         }
         if cfg!(windows) {
             fr_en("adb est introuvable. L'installer avec « winget install Google.PlatformTools », puis relancer.", "adb was not found. Install it with “winget install Google.PlatformTools”, then start again.").into()
+        } else if cfg!(target_os = "macos") {
+            fr_en("adb est introuvable. L'installer avec « brew install --cask android-platform-tools », puis relancer.", "adb was not found. Install it with “brew install --cask android-platform-tools”, then start again.").into()
         } else {
             fr_en("adb est introuvable. L'installer avec « sudo apt install adb », puis relancer.", "adb was not found. Install it with “sudo apt install adb”, then start again.").into()
         }

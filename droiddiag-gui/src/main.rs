@@ -1722,7 +1722,7 @@ fn file_name(p: &std::path::Path) -> String {
 
 fn open_folder(dir: &std::path::Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| tr!("dossier {} : {e}", "folder {}: {e}", dir.display()))?;
-    let prog = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let prog = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     let mut c = std::process::Command::new(prog).arg(dir).spawn().map_err(|e| tr!("ouverture impossible ({e}) : {}", "cannot open ({e}): {}", dir.display()))?;
     std::thread::spawn(move || c.wait());
     Ok(())

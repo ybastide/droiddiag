@@ -1,0 +1,128 @@
+# Compile et essaie à chaque envoi. Une étiquette « v1.2.3 » prépare en plus un brouillon de
+# Release avec tous les fichiers : rien n'est public avant le clic sur « Publish release ».
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    # la plus ancienne des versions visées : le .deb vaut pour elle et les suivantes
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: L'étiquette et la version sont les mêmes
+        if: github.ref_type == 'tag'
+        run: |
+          for f in droiddiag droiddiag-gui; do
+            v="$(grep -m1 '^version' "$f/Cargo.toml" | cut -d'"' -f2)"
+            if [ "v$v" != "$GITHUB_REF_NAME" ]; then
+              echo "::error::tag $GITHUB_REF_NAME, but $f/Cargo.toml says $v"
+              exit 1
+            fi
+          done
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig-dev dpkg-dev
+      - name: Essais, dont ceux du faux téléphone
+        run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: bash outils/faire-deb.sh livraison
+      - name: Les paquets s'installent
+        run: |
+          sudo apt-get install -y ./livraison/*.deb
+          droiddiag --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: livraison/*
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    env:
+      # rien à installer à côté des .exe
+      RUSTFLAGS: -C target-feature=+crt-static
+      # la bibliothèque de chiffrement fournit ce qu'un assembleur absent ferait
+      AWS_LC_SYS_PREBUILT_NASM: 1
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+        shell: bash
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: ./target/release/droiddiag.exe --version
+        shell: bash
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: |
+            target/release/droiddiag.exe
+            target/release/droiddiag-gui.exe
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-26-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin && rustup default stable
+      - name: Essais, dont ceux du faux téléphone
+        run: cargo test --locked
+      - name: Un seul programme pour les Mac Intel et Apple
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          v="$(grep -m1 '^version' droiddiag/Cargo.toml | cut -d'"' -f2)"
+          d="droiddiag-$v-macos"
+          mkdir "$d"
+          for p in droiddiag droiddiag-gui; do
+            lipo -create -output "$d/$p" "target/aarch64-apple-darwin/release/$p" "target/x86_64-apple-darwin/release/$p"
+            # signature locale, sans compte Apple : exigée par les Mac Apple
+            codesign --force --sign - "$d/$p"
+          done
+          cp README.md README.fr.md LICENSE LICENCES-TIERCES.txt "$d/"
+          "./$d/droiddiag" --version
+          tar czf "$d.tar.gz" "$d"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: droiddiag-*-macos.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: livraison
+          merge-multiple: true
+      - name: Brouillon de Release
+        run: |
+          cd livraison
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes --title "droiddiag ${GITHUB_REF_NAME#v}"
+          gh release upload "$GITHUB_REF_NAME" --clobber -- *

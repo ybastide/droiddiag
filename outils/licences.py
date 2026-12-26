@@ -6,7 +6,7 @@ import json, pathlib, subprocess
 racine = pathlib.Path(__file__).resolve().parent.parent
 cargo = lambda *a: subprocess.run(["cargo", *a], cwd=racine, check=True, capture_output=True, text=True).stdout
 utiles = set()
-for cible in ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu"):
+for cible in ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin"):
     for l in cargo("tree", "--target", cible, "-e", "normal", "--prefix", "none", "-f", "{p}").splitlines():
         if l.strip():
             utiles.add(tuple(l.split()[:2]))

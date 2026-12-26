@@ -29,7 +29,8 @@ case "$3" in
       set -- "$@" $(sed -n "s/^$1 //p" "$D/apps")
       [ -n "$5" ] && [ "$5" != "$3" ] && { echo "adb: failed to install: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]" >&2; exit 1; }
       [ -n "$4" ] && [ "$4" -gt "$2" ] && { echo "adb: failed to install: Failure [INSTALL_FAILED_VERSION_DOWNGRADE]" >&2; exit 1; }
-      sed -i "/^$1 /d" "$D/apps"; echo "$1 $2 $3" >> "$D/apps"
+      sed "/^$1 /d" "$D/apps" > "$D/apps.n" && mv "$D/apps.n" "$D/apps" || exit 1
+      echo "$1 $2 $3" >> "$D/apps"
       grep -q "^$1\( \|$\)" "$D/user" "$D/system" || echo "$1 null" >> "$D/user"
       drop "$1" "$D/removed"
     else drop "$(head -1 "$last")" "$D/removed"; fi

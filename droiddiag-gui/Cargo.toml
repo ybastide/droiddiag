@@ -1,11 +1,11 @@
 [package]
 name = "droiddiag-gui"
-version = "0.12.0"
+version = "0.12.1"
 edition = "2024"
 description = "Fenêtre de droiddiag : diagnostic et débloat réversible d'un téléphone Android"
 license = "GPL-3.0-or-later"
 
 [dependencies]
 eframe = "0.38.1"
-droiddiag = { version = "0.12.0", path = "../droiddiag" }
+droiddiag = { version = "0.12.1", path = "../droiddiag" }
 rfd = "0.18.0"

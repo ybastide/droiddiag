@@ -121,7 +121,7 @@ fn installation_puis_retour() {
     Fab { pkg: "org.lot", split: "config.fr", ..Fab::default() }.write(&d.join("lot/fr.apk"));
     let o = put(&f, &see(&f, &d).list);
     let done: Vec<&str> = o.done.iter().map(|x| x.pkg.as_str()).collect();
-    assert_eq!(done, ["org.lot", "org.neuf", "org.vieux"]);
+    assert_eq!(done, ["org.lot", "org.neuf", "org.vieux"], "{:?}", o.refused);
     assert!(o.refused.len() == 1 && o.refused[0].1.contains("signature différente"), "{:?}", o.refused);
     assert!(f.log().contains("install-multiple -r --user 0"));
     assert_eq!(get(&see(&f, &d), "org.vieux").change, Change::Same);
