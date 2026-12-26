@@ -11,19 +11,23 @@ use droiddiag::action::{self, Event, Kind, Op, Outcome};
 use droiddiag::apk;
 use droiddiag::lang::{self, english, fr_en};
 use droiddiag::tr;
-use droiddiag::adb::{Adb, Device, Phone};
+use droiddiag::adb::Adb;
 use droiddiag::install::{self, Candidate, Change, Found};
-use droiddiag::report::{GROUPS, Group, Item, Report, Risk, State, View, analyse, summary};
-use droiddiag::rules::{Choices, Rules};
-use droiddiag::snapshot::Snapshot;
-use droiddiag::store::{self, Folder, Store};
+use droiddiag::report::{GROUPS, Group, Item, Report, Risk, State, View, summary};
+use droiddiag::rules::Rules;
+use droiddiag::store::Store;
 use droiddiag::uad;
+use droiddiag_gui::controller::actions::{ActionLines, ActionPrompt};
+use droiddiag_gui::controller::jobs::{JobCoordinator, JobPoll, Jobs};
+use droiddiag_gui::controller::report::LoadedReport as Done;
+use droiddiag_gui::controller::{Command, Controller, ControllerError};
+use droiddiag_gui::StartupOptions;
 use eframe::egui::{self, Color32, RichText};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 const RED: Color32 = Color32::from_rgb(225, 85, 85);
@@ -54,19 +58,8 @@ fn title() -> String {
     tr!("droiddiag {} — diagnostic et débloat d'un téléphone Android", "droiddiag {} — check and debloat an Android phone", droiddiag::VERSION)
 }
 
-/// Travail en arrière-plan : la fenêtre ne doit jamais se figer.
-struct Job {
-    /// Recherche discrète des téléphones : sans témoin d'attente.
-    quiet: bool,
-    label: String,
-    started: Instant,
-    rx: Receiver<Msg>,
-}
-
 enum Msg {
     Label(String),
-    Devices(Result<Vec<Device>, String>),
-    Read(Result<(Phone, Snapshot), String>),
     Start { n: usize, op: Op },
     Step(String),
     End(Op, Result<(), String>),
@@ -74,6 +67,15 @@ enum Msg {
     List(Result<Rules, String>),
     Sent(Sends),
     Apks(PathBuf, Result<Found, String>),
+}
+
+impl Msg {
+    fn terminal(&self) -> bool {
+        match self {
+            Self::Label(_) | Self::Start { .. } | Self::Step(_) | Self::End(_, _) => false,
+            Self::Applied(_) | Self::List(_) | Self::Sent(_) | Self::Apks(_, _) => true,
+        }
+    }
 }
 
 /// Dossier d'APK comparé au téléphone, et ce qui y est coché.
@@ -95,39 +97,17 @@ impl Apks {
 /// Copies d'APK déposées sur le téléphone, appli par appli.
 type Sends = Vec<(String, Result<apk::Sent, String>)>;
 
-/// Un téléphone lu, ou un relevé ouvert sans téléphone.
-struct Done {
-    phone: Option<Phone>,
-    folder: Folder,
-    choices: Choices,
-    report: Report,
-    /// Journal annulable le plus récent.
-    undo: Option<(PathBuf, Vec<Op>)>,
-}
 
 /// Chaque action et son résultat (None : en cours).
 type Lines = Vec<(Op, Option<Result<(), String>>)>;
 
 /// Fenêtre par-dessus les autres.
 enum Dialog {
-    /// `first` : première opération sur ce téléphone, on rappelle la sauvegarde.
-    Confirm { ops: Vec<Op>, first: bool, saved: bool, wipe: bool },
     Running { ops: Vec<Op>, n: usize, lines: Lines, step: String, stop: Arc<AtomicBool> },
     /// `since` : la fermeture attend un instant, contre un clic parti trop tôt.
     Finished { since: Instant },
     Sending { step: String, stop: Arc<AtomicBool> },
     Sent(Sends),
-    /// Appli dangereuse : son nom à retaper pour la déverrouiller.
-    Unlock { op: Op, why: String, typed: String },
-}
-
-/// Action préparée. Décochée, elle reste dans la liste : rien ne se perd.
-#[derive(Clone, Copy)]
-struct Planned {
-    kind: Kind,
-    on: bool,
-    /// Déverrouillée par l'utilisateur.
-    forced: bool,
 }
 
 #[derive(Clone)]
@@ -137,19 +117,13 @@ enum Row {
 }
 
 struct App {
-    adb: Adb,
-    started_adb: bool,
     /// Partagées avec le travail en arrière-plan : mêmes règles à l'écran et à l'action.
     rules: Arc<Rules>,
     store: Store,
-    devices: Vec<Device>,
-    last_look: Option<Instant>,
-    /// Ouvrir tout seul l'unique téléphone, au lancement seulement.
-    auto_open: bool,
-    job: Option<Job>,
-    done: Option<Done>,
+    job: Jobs<Msg>,
+    controller: Controller,
+    report_revision: u64,
     dialog: Option<Dialog>,
-    plan: BTreeMap<String, Planned>,
     view: View,
     filter: String,
     folded: HashSet<Group>,
@@ -184,33 +158,21 @@ struct App {
 
 impl App {
     fn from_args() -> App {
-        let (mut file, mut dir, mut adb, mut apks) = (None, None, None, None);
-        let mut it = std::env::args_os().skip(1);
-        while let Some(a) = it.next() {
-            match a.to_str() {
-                Some("--dir") => dir = it.next().map(PathBuf::from),
-                Some("--install") => apks = it.next().map(PathBuf::from),
-                // lue par `lang::start`
-                Some("--lang") => drop(it.next()),
-                Some("--adb") => adb = it.next().map(PathBuf::from),
-                _ => file = Some(PathBuf::from(a)),
-            }
-        }
+        let StartupOptions { file, dir, adb, apks } = StartupOptions::parse(std::env::args_os().skip(1));
         let store = Store::new(dir);
         let (rules, warn) = uad::load(&store.base);
         let split = store.split();
+        let rules = Arc::new(rules);
+        let adb = Adb::find(adb);
+        let coordinator = JobCoordinator::default();
+        let controller = Controller::with_shared_rules(adb.clone(), Store::new(Some(store.base.clone())), rules.clone(), file.is_none(), coordinator.clone());
         let mut app = App {
-            adb: Adb::find(adb),
-            started_adb: false,
-            rules: Arc::new(rules),
+            rules,
             store,
-            devices: Vec::new(),
-            last_look: None,
-            auto_open: file.is_none(),
-            job: None,
-            done: None,
+            job: Jobs::with_coordinator(coordinator),
+            controller,
+            report_revision: 0,
             dialog: None,
-            plan: BTreeMap::new(),
             view: View::Normal,
             filter: String::new(),
             folded: HashSet::new(),
@@ -240,9 +202,9 @@ impl App {
     }
 
     fn spawn(&mut self, quiet: bool, label: &str, work: impl FnOnce(Sender<Msg>) + Send + 'static) {
-        let (tx, rx) = channel();
-        std::thread::spawn(move || work(tx));
-        self.job = Some(Job { quiet, label: label.into(), started: Instant::now(), rx });
+        if !self.job.start(quiet, label, work) {
+            self.error = Some(fr_en("un travail est déjà en cours", "a job is already running").into());
+        }
     }
 
     fn update_list(&mut self) {
@@ -258,47 +220,57 @@ impl App {
                 return;
             }
         };
+        let result = self.controller.dispatch(Command::ReplaceRules(new.clone()));
+        self.sync_report_change();
+        if let Err(e) = result {
+            self.status = Self::controller_error(e);
+            return;
+        }
         let old = std::mem::replace(&mut self.rules, new);
         let mut t = tr!("liste UAD-NG du {} : {} paquets", "UAD-NG list of {}: {} packages", uad::show_date(&self.rules.date), self.rules.len());
-        if let Some(d) = &self.done {
+        if let Some(d) = self.report() {
             let l = uad::changes(&old, &self.rules, d.report.items.iter().map(|i| i.pkg.as_str()));
             t += &match l.as_slice() {
                 [] => fr_en(", aucun avis changé pour ce téléphone", ", no change of advice for this phone").to_string(),
                 [(p, ..)] => tr!(", un avis changé pour ce téléphone : {p}", ", one change of advice for this phone: {p}"),
                 l => tr!(", {} avis changés pour ce téléphone, dont {}", ", {} changes of advice for this phone, including {}", l.len(), l[0].0),
             };
-            let (phone, snap) = (d.phone.clone(), d.report.snap.clone());
-            self.show(phone, snap);
         }
         self.status = t;
     }
 
-    /// Cherche les téléphones branchés.
     fn look(&mut self) {
-        let (adb, first) = (self.adb.clone(), !self.started_adb);
-        self.last_look = Some(Instant::now());
-        self.spawn(!first, fr_en("recherche des téléphones…", "looking for phones…"), move |tx| {
-            let r = if first { adb.start() } else { Ok(()) }.and_then(|_| adb.devices());
-            let _ = tx.send(Msg::Devices(r));
-        });
+        if let Err(error) = self.controller.dispatch(Command::Discover) {
+            self.error = Some(Self::controller_error(error));
+        }
+    }
+
+    fn retry_discovery(&mut self) {
+        if let Err(error) = self.controller.dispatch(Command::RetryDiscovery) {
+            self.error = Some(Self::controller_error(error));
+        }
     }
 
     fn open(&mut self, serial: &str) {
-        let phone = self.adb.phone(serial);
-        self.error = None;
-        self.spawn(false, fr_en("lecture du téléphone…", "reading the phone…"), move |tx| {
-            let r = phone.read(&mut |t| drop(tx.send(Msg::Label(tr!("lecture : {t}…", "reading: {t}…")))));
-            let _ = tx.send(Msg::Read(r.map(|s| (phone, s))));
-        });
+        match self.controller.dispatch(Command::OpenPhone(serial.into())) {
+            Ok(()) => {
+                self.error = None;
+                self.sync_report_change();
+            }
+            Err(error) => self.error = Some(Self::controller_error(error)),
+        }
     }
 
     fn open_file(&mut self, f: PathBuf) {
-        match store::read(&f).and_then(|t| Snapshot::parse(&t)) {
-            Ok(s) => {
-                self.show(None, s);
+        match self.controller.dispatch(Command::OpenSnapshot(f.clone())) {
+            Ok(()) => {
+                self.sync_report_change();
                 self.status = tr!("relevé {} : sans téléphone, rien ne peut être modifié", "saved state {}: without a phone, nothing can be changed", f.display());
             }
-            Err(e) => self.error = Some(tr!("{} : {e}", "{}: {e}", f.display())),
+            Err(e) => {
+                self.sync_report_change();
+                self.error = Some(tr!("{} : {}", "{}: {}", f.display(), Self::controller_error(e)));
+            }
         }
     }
 
@@ -309,91 +281,73 @@ impl App {
         }
     }
 
-    fn show(&mut self, phone: Option<Phone>, snap: Snapshot) {
-        let serial = phone.as_ref().map_or("", |p| p.serial.as_str());
-        let folder = self.store.phone(&snap, serial);
-        let choices = match folder.choices() {
-            Ok(c) => c,
-            Err(e) => {
-                // sans ses choix, l'outil pourrait proposer ce que l'utilisateur veut garder
-                self.error = Some(e);
-                self.done = None;
-                return;
-            }
+    fn report(&self) -> Option<Arc<Done>> {
+        self.controller.state().report_handle()
+    }
+
+    fn sync_report_change(&mut self) -> bool {
+        let state = self.controller.state();
+        if state.report_revision() == self.report_revision {
+            return false;
+        }
+        self.report_revision = state.report_revision();
+        let Some(loaded) = state.report_handle() else {
+            self.sel = None;
+            return false;
         };
-        let report = analyse(snap, &self.rules, &choices).with_folder(&folder, &self.rules);
-        let undo = phone.as_ref().and_then(|p| action::last_undo(&folder, &p.serial, &report));
-        // même téléphone : la liste préparée reste, sans ce qui est fait ou devenu impossible
-        let same = self.done.as_ref().is_some_and(|d| d.folder.dir == folder.dir);
-        self.plan.retain(|p, a| {
-            let Some(i) = report.get(p).filter(|_| same) else { return false };
-            if a.kind == Kind::Disable {
-                a.kind = report.best(i);
-            }
-            allowed(i, a.kind).is_ok()
-        });
+        let report = &loaded.report;
         self.sel = self.sel.take().filter(|p| report.get(p).is_some());
-        self.done = Some(Done { phone, folder, choices, report, undo });
+        true
+    }
+
+    fn controller_error(error: ControllerError) -> String {
+        match error {
+            ControllerError::Busy => fr_en("un travail est déjà en cours", "a job is already running").into(),
+            ControllerError::Failed(error) => error,
+        }
     }
 
     fn close(&mut self) {
-        (self.done, self.sel, self.auto_open) = (None, None, false);
-        self.plan.clear();
+        if let Err(error) = self.controller.dispatch(Command::Close) {
+            self.error = Some(Self::controller_error(error));
+            return;
+        }
+        self.sync_report_change();
+        self.sel = None;
         self.apks = None;
         self.status.clear();
         self.look();
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        while let Some(j) = &mut self.job {
-            let m = match j.rx.try_recv() {
-                Ok(m) => m,
-                Err(TryRecvError::Empty) => {
+        self.controller.poll();
+        if self.controller.state().pending() {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+        let loaded = self.sync_report_change();
+        if loaded && self.report().is_some_and(|report| report.phone.is_some())
+            && let Some(dir) = self.first_apks.take()
+        {
+            self.look_apks(dir);
+        }
+        loop {
+            let m = match self.job.poll_classified(Msg::terminal) {
+                JobPoll::Idle => break,
+                JobPoll::Message(m) => m,
+                JobPoll::Pending => {
                     ctx.request_repaint_after(Duration::from_millis(80));
                     return;
                 }
-                Err(TryRecvError::Disconnected) => {
-                    self.job = None;
+                JobPoll::Disconnected => {
                     self.dialog = None;
-                    self.error = Some(fr_en("le travail s'est interrompu (erreur interne) : relire le téléphone", "the work was interrupted (internal error): read the phone again").into());
-                    self.done = None;
+                    let _ = self.controller.dispatch(Command::WorkerDisconnected);
+                    self.sync_report_change();
                     return;
                 }
             };
             match m {
-                Msg::Label(t) => j.label = t,
-                Msg::Devices(r) => {
-                    self.job = None;
-                    match r {
-                        Ok(l) => {
-                            (self.started_adb, self.error) = (true, self.error.take().filter(|_| self.started_adb));
-                            self.devices = l;
-                            if let [d] = self.devices.as_slice()
-                                && d.ready.is_ok()
-                                && std::mem::take(&mut self.auto_open)
-                            {
-                                let s = d.serial.clone();
-                                self.open(&s);
-                            }
-                        }
-                        Err(e) => (self.error, self.started_adb, self.devices) = (Some(e), false, Vec::new()),
-                    }
-                }
-                Msg::Read(r) => {
-                    self.job = None;
-                    match r {
-                        Ok((p, s)) => {
-                            self.show(Some(p), s);
-                            if let Some(d) = self.first_apks.take() {
-                                self.look_apks(d);
-                            }
-                        }
-                        // l'ancien état disparaît aussi : sinon on le prendrait pour le nouveau
-                        Err(e) => (self.error, self.done) = (Some(e), None),
-                    }
-                }
+                Msg::Label(t) => self.job.set_label(t),
                 Msg::List(r) => {
-                    self.job = None;
                     self.use_list(r);
                 }
                 Msg::Start { n: k, op } => {
@@ -418,7 +372,6 @@ impl App {
                     }
                 }
                 Msg::Apks(dir, r) => {
-                    self.job = None;
                     match r {
                         Ok(f) if f.list.is_empty() && f.skipped.is_empty() => self.status = tr!("aucun APK dans {}", "no APK in {}", dir.display()),
                         Ok(found) => {
@@ -436,11 +389,9 @@ impl App {
                     }
                 }
                 Msg::Sent(l) => {
-                    self.job = None;
                     self.dialog = Some(Dialog::Sent(l));
                 }
                 Msg::Applied(r) => {
-                    self.job = None;
                     let lines = match self.dialog.take() {
                         Some(Dialog::Running { lines, .. }) => lines,
                         _ => Vec::new(),
@@ -453,11 +404,11 @@ impl App {
                         }
                         Err(e) => self.status = tr!("rien n'a été modifié : {e}", "nothing was changed: {e}"),
                     }
-                    for a in self.plan.values_mut() {
-                        a.on = false;
+                    if let Err(error) = self.controller.dispatch(Command::SetAllActions(false)) {
+                        self.status = Self::controller_error(error);
                     }
                     // toujours relire : l'écran doit montrer l'état réel
-                    if let Some(s) = self.done.as_ref().and_then(|d| d.phone.as_ref()).map(|p| p.serial.clone()) {
+                    if let Some(s) = self.report().and_then(|d| d.phone.as_ref().map(|p| p.serial.clone())) {
                         self.open(&s);
                     }
                 }
@@ -465,41 +416,18 @@ impl App {
             ctx.request_repaint();
         }
         // sur l'écran d'accueil, un téléphone branché apparaît tout seul
-        if self.done.is_none() && self.started_adb && self.last_look.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+        if self.report().is_none() && self.controller.state().should_retry_discovery() {
             self.look();
         }
-        if self.done.is_none() {
+        if self.report().is_none() {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
 
     fn busy(&self) -> bool {
-        self.job.as_ref().is_some_and(|j| !j.quiet)
+        self.controller.busy()
     }
 
-    fn apply(&mut self, ops: Vec<Op>) {
-        let Some(d) = &self.done else { return };
-        let Some(phone) = d.phone.clone() else { return };
-        // contrôlé ici, puis de nouveau par `apply` juste avant d'agir
-        if let Err(e) = action::check(&d.report, &ops) {
-            self.status = e;
-            return;
-        }
-        let (snap, folder, choices, rules) = (d.report.snap.clone(), d.folder.clone(), d.choices.clone(), self.rules.clone());
-        let stop = Arc::new(AtomicBool::new(false));
-        self.dialog = Some(Dialog::Running { ops: ops.clone(), n: 0, lines: Vec::new(), step: String::new(), stop: stop.clone() });
-        self.spawn(false, fr_en("application…", "applying…"), move |tx| {
-            let report = analyse(snap, &rules, &choices).with_folder(&folder, &rules);
-            let r = action::apply(&phone, &report, &folder, &ops, true, &stop, &mut |e| {
-                let _ = tx.send(match e {
-                    Event::Start { n, op, .. } => Msg::Start { n, op: op.clone() },
-                    Event::Step(t) => Msg::Step(t.into()),
-                    Event::End { op, result } => Msg::End(op.clone(), result),
-                });
-            });
-            let _ = tx.send(Msg::Applied(r));
-        });
-    }
 
     /// Dossier d'APK à installer : celui déjà ouvert, relu, sinon celui que l'utilisateur choisit.
     fn open_apks(&mut self, other: bool) {
@@ -516,7 +444,7 @@ impl App {
     }
 
     fn look_apks(&mut self, dir: PathBuf) {
-        let Some(d) = &self.done else { return };
+        let Some(d) = self.report() else { return };
         let Some(phone) = d.phone.clone() else { return };
         let snap = d.report.snap.clone();
         self.show_apks = false;
@@ -527,7 +455,7 @@ impl App {
     }
 
     fn install(&mut self, l: Vec<Candidate>) {
-        let Some(d) = &self.done else { return };
+        let Some(d) = self.report() else { return };
         let Some(phone) = d.phone.clone() else { return };
         let (snap, folder) = (d.report.snap.clone(), d.folder.clone());
         let stop = Arc::new(AtomicBool::new(false));
@@ -548,7 +476,7 @@ impl App {
 
     /// Liste des APK d'un dossier : à cocher, avec les avertissements. Sert aussi d'aperçu.
     fn apks_window(&mut self, ctx: &egui::Context) {
-        if !self.show_apks || self.dialog.is_some() || self.done.as_ref().is_none_or(|d| d.phone.is_none()) {
+        if !self.show_apks || self.dialog.is_some() || self.controller.state().actions().prompt().is_some() || self.report().is_none_or(|d| d.phone.is_none()) {
             return;
         }
         let Some(mut a) = self.apks.take() else { return };
@@ -660,7 +588,7 @@ impl App {
     }
 
     fn xiaomi(&self) -> bool {
-        self.done.as_ref().is_some_and(|d| d.report.snap.prop("ro.product.manufacturer").eq_ignore_ascii_case("xiaomi"))
+        self.report().is_some_and(|d| d.report.snap.prop("ro.product.manufacturer").eq_ignore_ascii_case("xiaomi"))
     }
 
     /// Dépose sur le téléphone des APK du dossier ouvert.
@@ -675,7 +603,7 @@ impl App {
     }
 
     fn send_with(&mut self, l: Vec<(String, impl FnOnce() -> Result<apk::Saved, String> + Send + 'static)>) {
-        let Some(phone) = self.done.as_ref().and_then(|d| d.phone.clone()) else { return };
+        let Some(phone) = self.report().and_then(|d| d.phone.clone()) else { return };
         let stop = Arc::new(AtomicBool::new(false));
         self.dialog = Some(Dialog::Sending { step: String::new(), stop: stop.clone() });
         self.spawn(false, fr_en("copie vers le téléphone…", "copying to the phone…"), move |tx| {
@@ -693,17 +621,15 @@ impl App {
     }
 
     fn keep(&mut self, pkg: &str, keep: bool) {
-        let Some(d) = &mut self.done else { return };
-        let mut c = d.choices.clone();
-        c.set(pkg, keep);
-        if let Err(e) = d.folder.save_choices(&c) {
-            self.status = e;
+        if let Err(e) = self.controller.dispatch(Command::SetKeep { package: pkg.into(), keep }) {
+            self.status = Self::controller_error(e);
             return;
         }
-        d.report = analyse(d.report.snap.clone(), &self.rules, &c).with_folder(&d.folder, &self.rules);
-        d.choices = c;
+        self.sync_report_change();
         if keep {
-            self.plan.remove(pkg);
+            if let Err(error) = self.controller.dispatch(Command::RemoveAction(pkg.into())) {
+                self.status = Self::controller_error(error);
+            }
         }
         self.status = tr!("{pkg} : {}", "{pkg}: {}", if keep { fr_en("gardée", "kept") } else { fr_en("peut de nouveau être proposée", "can be proposed again") });
     }
@@ -740,18 +666,18 @@ impl App {
                         ui.close();
                     }
                 });
-                if let Some(p) = self.done.as_ref().and_then(|d| d.phone.as_ref())
+                if let Some(p) = self.report().and_then(|d| d.phone.clone())
                     && ui.button(fr_en("Relire", "Read again")).on_hover_text(fr_en("relit le téléphone", "reads the phone again")).clicked()
                 {
                     reread = Some(p.serial.clone());
                 }
-                if self.done.as_ref().is_some_and(|d| d.phone.is_some())
+                if self.report().is_some_and(|d| d.phone.is_some())
                     && ui.button(fr_en("Installer des APK…", "Install APKs…")).on_hover_text(fr_en("choisir un dossier d'APK, comparer au téléphone, cocher", "choose a folder of APKs, compare with the phone, tick")).clicked()
                 {
                     apks = true;
                 }
             });
-            if let Some(d) = &self.done {
+            if let Some(d) = self.report() {
                 let s = &d.report.snap;
                 ui.label(RichText::new(s.model()).strong()).on_hover_text(tr!("nom de code : {}", "code name: {}", s.prop("ro.product.device")));
                 ui.label(tr!(
@@ -783,7 +709,7 @@ impl App {
                 self.open(&s);
             }
         });
-        if let Some(d) = &self.done {
+        if let Some(d) = self.report() {
             ui.horizontal(|ui| {
                 ui.label(fr_en("Montrer :", "Show:"));
                 ui.selectable_value(&mut self.view, View::Normal, fr_en("l'essentiel", "essentials")).on_hover_text(fr_en("ce qui appelle une décision, et ce qui est déjà fait", "what needs a decision, and what is already done"));
@@ -802,9 +728,10 @@ impl App {
     }
 
     fn spinner(&self, ui: &mut egui::Ui) {
-        if let Some(j) = self.job.as_ref().filter(|j| !j.quiet && j.started.elapsed().as_secs_f32() > 0.4) {
+        if let Some(label) = self.controller.visible_label(Duration::from_millis(400)).or_else(|| self.job.visible_label(Duration::from_millis(400))) {
             ui.add(egui::Spinner::new());
-            ui.label(&j.label);
+            let progress = self.controller.state().progress().map(|step| tr!("lecture : {step}…", "reading: {step}…"));
+            ui.label(progress.as_deref().unwrap_or(label));
         }
     }
 
@@ -857,6 +784,9 @@ impl App {
                 if ui.small_button(if all { fr_en("tout décocher", "untick all") } else { fr_en("tout cocher", "tick all") }).clicked() {
                     for i in l {
                         self.tick(i, d.report.best(i), !all);
+                        if matches!(self.controller.state().actions().prompt(), Some(ActionPrompt::Unlock { .. })) {
+                            break;
+                        }
                     }
                 }
             }
@@ -966,18 +896,12 @@ impl App {
     }
 
     fn planned(&self, pkg: &str) -> bool {
-        self.plan.get(pkg).is_some_and(|a| a.on)
+        self.controller.state().actions().planned(pkg)
     }
 
     fn tick(&mut self, i: &Item, kind: Kind, on: bool) {
-        let forced = self.plan.get(&i.pkg).is_some_and(|a| a.forced);
-        if on && kind != Kind::Restore && i.risk().danger() && !forced {
-            let op = Op { forced: true, ..Op::new(kind, &i.pkg) };
-            self.dialog = Some(Dialog::Unlock { op, why: i.risk().text().into(), typed: String::new() });
-        } else if on {
-            self.plan.insert(i.pkg.clone(), Planned { kind, on, forced });
-        } else if let Some(a) = self.plan.get_mut(&i.pkg) {
-            a.on = false;
+        if let Err(error) = self.controller.dispatch(Command::SetAction { package: i.pkg.clone(), kind, selected: on }) {
+            self.error = Some(Self::controller_error(error));
         }
     }
 
@@ -993,7 +917,7 @@ impl App {
     }
 
     fn plan_box(&mut self, ui: &mut egui::Ui, i: &Item, kind: Kind, live: bool, label: &str, hint: &str) {
-        let mut on = self.plan.get(&i.pkg).is_some_and(|a| a.on && a.kind == kind);
+        let mut on = self.controller.state().actions().plan().get(&i.pkg).is_some_and(|a| a.on && a.kind == kind);
         let r = ui.add_enabled(live, egui::Checkbox::new(&mut on, label));
         if !hint.is_empty() {
             r.clone().on_hover_text(hint);
@@ -1007,82 +931,104 @@ impl App {
         // garde sa hauteur même vide
         ui.set_min_height(ui.available_height());
         ui.add_space(4.0);
-        let first = !d.folder.used();
-        let ops: Vec<Op> = self.plan.iter().filter(|(_, a)| a.on).map(|(p, a)| Op { forced: a.forced, ..Op::new(a.kind, p) }).collect();
-        let problem = action::check(&d.report, &ops).err();
+        let plan = self.controller.state().actions().plan().clone();
+        let problem = self.controller.state().action_error();
+        let mut commands = Vec::new();
+        let mut show_install_result = false;
         ui.horizontal_wrapped(|ui| {
-            let n = self.plan.values().filter(|a| a.on).count();
+            let n = plan.values().filter(|a| a.on).count();
             ui.label(RichText::new(fr_en("Actions préparées", "Planned actions")).strong());
-            ui.label(tr!("{n} cochée(s) sur {}", "{n} ticked out of {}", self.plan.len()));
+            ui.label(tr!("{n} cochée(s) sur {}", "{n} ticked out of {}", plan.len()));
             let ready = d.phone.is_some() && !self.busy();
             if ui.add_enabled(ready && n > 0 && problem.is_none(), egui::Button::new(fr_en("Appliquer…", "Apply…"))).on_hover_text(fr_en("montre d'abord un aperçu", "shows a preview first")).clicked() {
-                self.dialog = Some(Dialog::Confirm { ops: ops.clone(), first, saved: false, wipe: false });
+                commands.push(Command::PrepareActionPreview);
             }
-            let all = self.plan.values().all(|a| a.on || a.forced);
-            if ui.add_enabled(!self.plan.is_empty() && !all, egui::Button::new(fr_en("Tout cocher", "Tick all"))).clicked() {
-                self.plan.values_mut().filter(|a| !a.forced).for_each(|a| a.on = true);
+            let all = plan.values().all(|a| a.on || a.forced);
+            if ui.add_enabled(!plan.is_empty() && !all, egui::Button::new(fr_en("Tout cocher", "Tick all"))).clicked() {
+                commands.extend(plan.iter().filter(|(_, a)| !a.forced).map(|(package, action)| Command::SetAction { package: package.clone(), kind: action.kind, selected: true }));
             }
             if ui.add_enabled(n > 0, egui::Button::new(fr_en("Tout décocher", "Untick all"))).on_hover_text(fr_en("les applis restent dans la liste", "the apps stay in the list")).clicked() {
-                self.plan.values_mut().for_each(|a| a.on = false);
+                commands.push(Command::SetAllActions(false));
             }
-            if ui.add_enabled(!self.plan.is_empty(), egui::Button::new(fr_en("Vider", "Clear"))).on_hover_text(fr_en("enlève tout de cette liste, sans toucher au téléphone", "takes everything off this list, without touching the phone")).clicked() {
-                self.plan.clear();
+            if ui.add_enabled(!plan.is_empty(), egui::Button::new(fr_en("Vider", "Clear"))).on_hover_text(fr_en("enlève tout de cette liste, sans toucher au téléphone", "takes everything off this list, without touching the phone")).clicked() {
+                commands.push(Command::ClearActionPlan);
             }
-            let to_remove = |p: &String, a: &Planned| a.on && a.kind == Kind::Disable && d.report.get(p).is_some_and(|i| i.can_uninstall().is_ok());
-            if self.plan.iter().any(|(p, a)| to_remove(p, a))
+            let to_remove = |p: &String, a: &droiddiag_gui::controller::actions::PlannedAction| a.on && a.kind == Kind::Disable && d.report.get(p).is_some_and(|i| i.can_uninstall().is_ok());
+            if plan.iter().any(|(p, a)| to_remove(p, a))
                 && ui.button(fr_en("Retirer plutôt", "Remove instead")).on_hover_text(fr_en("passe de « désactiver » à « retirer » tout ce qui est coché", "switches everything ticked from “disable” to “remove”")).clicked()
             {
-                self.plan.iter_mut().filter(|(p, a)| to_remove(p, a)).for_each(|(_, a)| a.kind = Kind::Uninstall);
+                commands.push(Command::RemoveInstead);
             }
             ui.separator();
-            if self.last.is_some() && ui.button(fr_en("Dernier résultat…", "Last result…")).on_hover_text(fr_en("ce que la dernière opération a fait, appli par appli", "what the last operation did, app by app")).clicked() {
-                self.dialog = Some(Dialog::Finished { since: Instant::now() });
+            let has_result = self.last.is_none() && self.controller.state().actions().last_result().is_some();
+            if (has_result || self.last.is_some()) && ui.button(fr_en("Dernier résultat…", "Last result…")).on_hover_text(fr_en("ce que la dernière opération a fait, appli par appli", "what the last operation did, app by app")).clicked() {
+                if has_result {
+                    commands.push(Command::ShowLastActionResult);
+                } else {
+                    show_install_result = true;
+                }
             }
             let b = ui.add_enabled(ready && d.undo.is_some(), egui::Button::new(fr_en("Revenir en arrière…", "Undo…")));
             let b = b.on_hover_text(d.undo.as_ref().map_or(String::new(), |(j, l)| tr!("annule la dernière opération : {} appli(s), {}", "undoes the last operation: {} app(s), {}", l.len(), file_name(j))));
-            if b.on_disabled_hover_text(fr_en("rien à annuler sur ce téléphone", "nothing to undo on this phone")).clicked()
-                && let Some((_, ops)) = &d.undo
-            {
-                self.dialog = Some(Dialog::Confirm { ops: ops.clone(), first: false, saved: false, wipe: false });
+            if b.on_disabled_hover_text(fr_en("rien à annuler sur ce téléphone", "nothing to undo on this phone")).clicked() {
+                commands.push(Command::PrepareUndo);
             }
         });
         if let Some(e) = &problem {
             warn(ui, RED, e);
         }
         ui.separator();
-        if self.plan.is_empty() {
+        if plan.is_empty() {
             ui.weak(fr_en("Aucune. Coche des applis dans la liste de gauche.", "None. Tick apps in the list on the left."));
-            return;
         }
-        let mut drop_one = None;
+        let mut changed_plan = Vec::new();
+        let mut removed = Vec::new();
         egui::ScrollArea::vertical().id_salt("actions").auto_shrink([false, false]).show(ui, |ui| {
-            for (p, a) in &mut self.plan {
+            for (p, a) in &plan {
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut a.on, "");
-                    let c = if a.on { kind_color(a.kind) } else { ui.visuals().weak_text_color() };
-                    let kinds = d.report.get(p).map_or(Vec::new(), |i| kinds(&d.report, i));
-                    if kinds.len() > 1 {
+                    let mut on = a.on;
+                    if ui.checkbox(&mut on, "").changed() {
+                        changed_plan.push(Command::SetAction { package: p.clone(), kind: a.kind, selected: on });
+                    }
+                    let c = if on { kind_color(a.kind) } else { ui.visuals().weak_text_color() };
+                    let available = d.report.get(p).map_or(Vec::new(), |i| droiddiag_gui::controller::actions::kinds(&d.report, i));
+                    let mut kind = a.kind;
+                    if available.len() > 1 {
                         let text = RichText::new(a.kind.label()).color(c);
                         egui::ComboBox::from_id_salt(("action", p)).width(90.0).selected_text(text).show_ui(ui, |ui| {
-                            for k in kinds {
-                                ui.selectable_value(&mut a.kind, k, k.label());
+                            for k in available {
+                                ui.selectable_value(&mut kind, k, k.label());
                             }
                         });
                     } else {
                         ui.colored_label(c, a.kind.label());
                     }
                     if ui.small_button("x").on_hover_text(fr_en("enlever de cette liste", "take off this list")).clicked() {
-                        drop_one = Some(p.clone());
+                        removed.push(Command::RemoveAction(p.clone()));
                     }
-                    let name = if a.on { RichText::new(p) } else { RichText::new(p).weak() };
+                    if kind != a.kind {
+                        changed_plan.push(Command::SetActionKind { package: p.clone(), kind });
+                    }
+                    let name = if on { RichText::new(p) } else { RichText::new(p).weak() };
                     if ui.add(egui::Label::new(name).truncate().sense(egui::Sense::click())).on_hover_text(fr_en("voir le détail", "see the details")).clicked() {
                         self.sel = Some(p.clone());
                     }
                 });
             }
         });
-        if let Some(p) = drop_one {
-            self.plan.remove(&p);
+        commands.extend(changed_plan);
+        commands.extend(removed);
+        if show_install_result {
+            self.dialog = Some(Dialog::Finished { since: Instant::now() });
+        }
+        for command in commands {
+            if let Err(error) = self.controller.dispatch(command) {
+                self.status = Self::controller_error(error);
+                break;
+            }
+            if matches!(self.controller.state().actions().prompt(), Some(ActionPrompt::Unlock { .. })) {
+                break;
+            }
         }
     }
 
@@ -1103,14 +1049,15 @@ impl App {
                 self.status = open_folder(&d.folder.dir).err().unwrap_or_default();
             }
             ui.separator();
-            ui.add(egui::Label::new(&self.status).truncate()).on_hover_text(&self.status);
+            let status = self.controller.state().actions().status().unwrap_or(&self.status);
+            ui.add(egui::Label::new(status).truncate()).on_hover_text(status);
         });
     }
 
     /// Écran d'accueil : téléphones branchés, ou quoi faire s'il n'y en a pas.
     fn welcome(&mut self, ui: &mut egui::Ui) {
         ui.add_space(20.0);
-        if let Some(e) = &self.error {
+        if let Some(e) = self.error.as_deref().or(self.controller.state().error()) {
             ui.add(egui::Label::new(RichText::new(tr!("erreur : {e}", "error: {e}")).color(RED)).wrap());
             ui.add_space(10.0);
         }
@@ -1122,7 +1069,7 @@ impl App {
             ui.add_space(10.0);
         }
         let mut go = None;
-        if self.devices.is_empty() {
+        if self.controller.state().devices().is_empty() {
             ui.heading(fr_en("Aucun téléphone trouvé", "No phone found"));
             ui.label(fr_en("Sur le téléphone :", "On the phone:"));
             ui.label(fr_en("  1. Paramètres > À propos du téléphone : appuyer 7 fois sur le numéro de version (sur Xiaomi, la version MIUI ou HyperOS).", "  1. Settings > About phone: tap the build number 7 times (on Xiaomi, the MIUI or HyperOS version)."));
@@ -1131,7 +1078,7 @@ impl App {
             ui.weak(fr_en("Toujours rien : essayer un autre câble, puis le mode « Transfert de fichiers ».", "Still nothing: try another cable, then the “File transfer” mode."));
         } else {
             ui.heading(fr_en("Téléphones branchés", "Connected phones"));
-            for d in &self.devices {
+            for d in self.controller.state().devices() {
                 ui.horizontal(|ui| {
                     let name = if d.model.is_empty() { d.serial.clone() } else { format!("{}  ({})", d.model, d.serial) };
                     if ui.add_enabled(d.ready.is_ok(), egui::Button::new(name)).clicked() {
@@ -1146,8 +1093,8 @@ impl App {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.button(fr_en("Chercher de nouveau", "Look again")).clicked() {
-                (self.error, self.started_adb) = (None, false);
-                self.look();
+                self.error = None;
+                self.retry_discovery();
             }
             if ui.button(fr_en("Ouvrir un relevé…", "Open a saved state…")).on_hover_text(fr_en("étudier un relevé enregistré, sans téléphone", "study a saved state, without a phone")).clicked() {
                 self.pick_file();
@@ -1203,6 +1150,7 @@ impl App {
             if self.purge_all {
                 warn(ui, ORANGE, fr_en("« Revenir en arrière… » sera perdu. Les applis pourront toujours être remises une par une.", "“Undo…” will be lost. Apps can still be restored one by one."));
             }
+            let report = self.report();
             let mut row = |ui: &mut egui::Ui, name: &str, l: Vec<PathBuf>, all: bool| {
                 ui.horizontal(|ui| {
                     let kb = l.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum::<u64>().div_ceil(1024);
@@ -1219,7 +1167,7 @@ impl App {
                     }
                 });
             };
-            if let Some(d) = self.done.as_ref().filter(|d| d.phone.is_some()) {
+            if let Some(d) = report.as_deref().filter(|d| d.phone.is_some()) {
                 row(ui, fr_en("Ce téléphone", "This phone"), d.folder.old_logs(self.purge_all), false);
             }
             let every = self.store.folders().iter().flat_map(|f| f.old_logs(self.purge_all)).collect();
@@ -1230,7 +1178,7 @@ impl App {
             let size = apk::mb(copies.iter().map(|s| s.bytes).sum());
             ui.label(tr!("{} appli(s), {size} Mo : servent à remettre les applis ordinaires retirées.", "{} app(s), {size} MB: used to restore the ordinary apps you removed.", copies.len()));
             // celles d'un téléphone absent peuvent encore servir : on ne sait pas
-            let known = self.done.as_ref().filter(|d| d.phone.is_some());
+            let known = report.as_deref().filter(|d| d.phone.is_some());
             let back: Vec<apk::Saved> = known.map_or(Vec::new(), |d| apk::saved(&d.folder).into_iter().filter(|s| d.report.get(&s.pkg).is_some_and(|i| i.state != State::Removed)).collect());
             ui.horizontal(|ui| {
                 for (all, name, l) in [(false, fr_en("Effacer les inutiles…", "Delete the unneeded ones…"), &back), (true, fr_en("Tout effacer…", "Delete all…"), &copies)] {
@@ -1264,10 +1212,11 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title()));
             self.status = self.store.save_setting("lang", if en { "en" } else { "fr" }).err().unwrap_or_default();
             // les avis des applis sont écrits dans la langue de leur lecture
-            if let Some(d) = self.done.take() {
-                let (phone, snap) = (d.phone.clone(), d.report.snap.clone());
-                self.done = Some(d);
-                self.show(phone, snap);
+            if self.report().is_some() {
+                if let Err(error) = self.controller.dispatch(Command::RebuildReport) {
+                    self.status = Self::controller_error(error);
+                }
+                self.sync_report_change();
             }
         }
         if show {
@@ -1277,10 +1226,11 @@ impl App {
             self.copies_sure = None;
             let r: Result<Vec<()>, String> = l.iter().map(apk::delete).collect();
             self.status = r.map_or_else(|e| e, |l| tr!("{} copie(s) d'APK effacée(s)", "{} APK copy(ies) deleted", l.len()));
-            if let Some(d) = self.done.take() {
-                let (phone, snap) = (d.phone.clone(), d.report.snap.clone());
-                self.done = Some(d);
-                self.show(phone, snap);
+            if self.report().is_some() {
+                if let Err(error) = self.controller.dispatch(Command::RebuildReport) {
+                    self.status = Self::controller_error(error);
+                }
+                self.sync_report_change();
             }
         }
         if let Some(all) = purge {
@@ -1293,20 +1243,227 @@ impl App {
 
     fn purge(&mut self, every: bool) {
         self.purge_sure = None;
-        let l = if every { self.store.folders() } else { self.done.iter().map(|d| d.folder.clone()).collect() };
+        let l = if every { self.store.folders() } else { self.report().into_iter().map(|d| d.folder.clone()).collect() };
         let r: Result<Vec<usize>, String> = l.iter().map(|f| f.purge(self.purge_all)).collect();
         self.status = r.map_or_else(|e| e, |n| tr!("{} fichier(s) effacé(s)", "{} file(s) deleted", n.iter().sum::<usize>()));
-        if let Some(d) = &mut self.done {
-            d.undo = d.phone.as_ref().and_then(|p| action::last_undo(&d.folder, &p.serial, &d.report));
+        if let Err(error) = self.controller.dispatch(Command::RefreshUndo) {
+            self.status = Self::controller_error(error);
         }
     }
 
+    fn action_dialog(&mut self, ctx: &egui::Context) -> bool {
+        let Some(prompt) = self.controller.state().actions().prompt().cloned() else { return false };
+        let report = self.report();
+        let last = self.controller.state().actions().last_result().cloned();
+        let busy = self.busy();
+        let xiaomi = self.xiaomi();
+        let item = |package: &str| report.as_deref().and_then(|d| d.report.get(package));
+        let system = |package: &str| item(package).is_none_or(|i| i.system);
+        let removed = |package: &str| item(package).is_some_and(|i| i.state == State::Removed);
+        let note = |op: &Op| {
+            let Some(i) = item(&op.pkg) else { return (String::new(), ORANGE) };
+            match i.risk() {
+                _ if op.kind == Kind::Restore => (i.restore_note().unwrap_or_default().to_string(), ORANGE),
+                Risk::Danger(text) => (tr!("{} Le téléphone peut ne plus démarrer.", "{} The phone may no longer start.", text), RED),
+                _ if op.bare => (fr_en("sans copie : l'outil ne pourra pas la remettre", "without a copy: this tool will not be able to restore it").into(), RED),
+                Risk::Warn(text) => (text, ORANGE),
+                Risk::Note(_) | Risk::None => (String::new(), ORANGE),
+            }
+        };
+        let mut command = None;
+        let mut cancel = false;
+        let mut typed_update = None;
+        let mut send_apps = false;
+        let mut send = None;
+        let mut bare = false;
+        egui::Modal::new(egui::Id::unique("action-dialog")).show(ctx, |ui| {
+            ui.set_width(620.0);
+            match prompt {
+                ActionPrompt::Unlock { op, reason, mut typed_name } => {
+                    ui.heading(fr_en("Appli dangereuse", "Dangerous app"));
+                    ui.label(RichText::new(&op.pkg).strong());
+                    warn(ui, RED, &reason);
+                    ui.label(fr_en("Si le téléphone ne démarre plus, l'annulation risque d'être impossible : il ne resterait que la réinitialisation, qui efface tout.", "If the phone no longer starts, undoing may be impossible: only a factory reset would remain, and it erases everything."));
+                    ui.label(fr_en("Elle s'applique seule, suivie d'un redémarrage. C'est toi qui décides.", "It is applied alone, followed by a reboot. It is your call."));
+                    ui.add_space(6.0);
+                    ui.label(fr_en("Pour la déverrouiller, retape son nom :", "To unlock it, type its name:"));
+                    let response = ui.add(egui::TextEdit::singleline(&mut typed_name).desired_width(f32::INFINITY));
+                    response.request_focus();
+                    if response.changed() {
+                        typed_update = Some(typed_name.clone());
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(typed_name.trim() == op.pkg, egui::Button::new(fr_en("Déverrouiller", "Unlock"))).clicked() {
+                            command = Some(Command::UnlockDangerous);
+                        }
+                        cancel = ui.button(fr_en("Annuler", "Cancel")).clicked();
+                    });
+                }
+                ActionPrompt::Preview { ops, first_use, backups_acknowledged, wipe, .. } => {
+                    let mut saved = backups_acknowledged;
+                    let mut wipe = wipe;
+                    ui.heading(tr!("Aperçu : {} action(s)", "Preview: {} action(s)", ops.len()));
+                    ui.add_space(4.0);
+                    op_list(ui, false, ops.iter().map(|op| { let (text, color) = note(op); (op, text, color) }));
+                    if ops.iter().any(|op| op.forced && op.kind != Kind::Restore) {
+                        ui.label(fr_en("Noté dans un journal. Réversible seulement tant que le téléphone démarre.", "Written to a journal. Reversible only as long as the phone starts."));
+                    } else if ops.iter().any(|op| op.bare) || wipe {
+                        ui.label(fr_en("Noté dans un journal, mais pas entièrement réversible.", "Written to a journal, but not fully reversible."));
+                    } else if ops.iter().any(|op| op.kind != Kind::Restore) {
+                        ui.label(fr_en("Tout est réversible, et noté dans un journal.", "Everything is reversible, and written to a journal."));
+                    }
+                    let plain = |kind: Kind| ops.iter().filter(|op| op.kind == kind && !system(&op.pkg)).count();
+                    if plain(Kind::Uninstall) > 0 {
+                        if ops.iter().any(|op| !op.bare && op.kind == Kind::Uninstall && !system(&op.pkg)) {
+                            ui.label(tr!("{} appli(s) ordinaire(s) à retirer : leur APK est d'abord copié sur l'ordinateur. Si la copie échoue, l'appli reste en place.", "{} ordinary app(s) to remove: the APK is first copied to the computer. If the copy fails, the app stays in place.", plain(Kind::Uninstall)));
+                            if xiaomi {
+                                ui.weak(fr_en("Pour les remettre, un Xiaomi demandera l'option « Installer via USB », qui exige une carte SIM et un compte Mi.", "To restore them, a Xiaomi phone will require the “Install via USB” option, which needs a SIM card and a Mi account."));
+                            }
+                        }
+                        if ui.checkbox(&mut wipe, fr_en("Effacer aussi leurs données (définitif)", "Also erase their data (for good)")).changed() {
+                            command = Some(Command::SetWipe(wipe));
+                        }
+                    }
+                    if ops.iter().any(|op| op.kind == Kind::Restore && removed(&op.pkg) && !system(&op.pkg)) {
+                        ui.label(fr_en("Garde l'écran du téléphone allumé : il peut demander d'accepter l'installation.", "Keep the phone's screen on: it may ask you to accept the installation."));
+                    }
+                    if first_use && ui.checkbox(&mut saved, fr_en("Photos, contacts et messages de ce téléphone sont sauvegardés", "The photos, contacts and messages of this phone are backed up")).changed() {
+                        command = Some(Command::SetBackupAcknowledged(saved));
+                    }
+                    if ops.iter().any(|op| op.kind == Kind::Disable) && !report.as_deref().is_some_and(|d| d.report.locked) {
+                        ui.weak(fr_en("Si le téléphone interdit de désactiver une appli du système, elle sera retirée à la place.", "If the phone forbids disabling a system app, it will be removed instead."));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(saved || !first_use, egui::Button::new(fr_en("Appliquer", "Apply"))).clicked() {
+                            command = Some(Command::ConfirmAction);
+                        }
+                        cancel = ui.button(fr_en("Annuler", "Cancel")).clicked();
+                    });
+                }
+                ActionPrompt::Running { ops, current, lines, step, stop_requested } => {
+                    ui.heading(fr_en("Application en cours", "Working"));
+                    ui.weak(if current == 0 { fr_en("Vérification du téléphone avant d'agir… Laisser le câble branché.", "Checking the phone before acting… Leave the cable plugged in.") } else { fr_en("Laisser le câble branché.", "Leave the cable plugged in.") });
+                    let finished = lines.iter().filter(|line| line.1.is_some()).count();
+                    ui.add(egui::ProgressBar::new(finished as f32 / ops.len().max(1) as f32).text(tr!("{} sur {}", "{} of {}", current, ops.len())));
+                    result_list(ui, true, &lines);
+                    ui.weak(if step.is_empty() { " " } else { &step });
+                    if ui.add_enabled(!stop_requested, egui::Button::new(fr_en("Arrêter", "Stop"))).on_hover_text(fr_en("après l'appli en cours", "after the current app")).clicked() {
+                        command = Some(Command::StopAction);
+                    }
+                }
+                ActionPrompt::Finished => {
+                    let Some(result) = &last else {
+                        cancel = true;
+                        return;
+                    };
+                    let outcome = &result.outcome;
+                    let lines = &result.lines;
+                    let same_phone = report.as_deref().and_then(|d| d.phone.as_ref()).is_some_and(|phone| phone.serial == result.phone_serial);
+                    let apps: Vec<Candidate> = match (&self.apks, outcome) {
+                        (Some(apks), outcome) => {
+                            let bad = |package: &str| outcome.refused.iter().any(|(op, error)| op.kind == Kind::Install && op.pkg == package && install::cable_refused(error));
+                            apks.found.list.iter().filter(|candidate| bad(candidate.pkg())).cloned().collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    let by_hand: Vec<apk::Saved> = match report.as_deref() {
+                        Some(d) if same_phone && outcome.refused.iter().any(|(op, _)| op.kind == Kind::Restore) => {
+                            let bad = |package: &str| outcome.refused.iter().any(|(op, _)| op.kind == Kind::Restore && op.pkg == package) && d.report.get(package).is_some_and(|item| item.state == State::Removed);
+                            apk::saved(&d.folder).into_iter().filter(|saved| bad(&saved.pkg)).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    ui.heading(if outcome.stopped.is_some() { fr_en("Arrêté avant la fin", "Stopped before the end") } else { fr_en("Terminé", "Finished") });
+                    if let Some(stopped) = &outcome.stopped {
+                        warn(ui, RED, stopped);
+                    }
+                    ui.label(RichText::new(format!("{}.", action::count_text(outcome))).strong());
+                    let (bad, good): (ActionLines, ActionLines) = lines.iter().cloned().partition(|(_, result)| !matches!(result, Some(Ok(()))));
+                    result_list(ui, false, &[bad, good].concat());
+                    if outcome.done.iter().any(|op| op.forced) {
+                        warn(ui, ORANGE, fr_en("Appli dangereuse enlevée. Avant de redémarrer, vérifie que le téléphone répond bien ; sinon, reviens en arrière tout de suite.", "Dangerous app removed. Before rebooting, check that the phone still responds well; if not, undo right away."));
+                    } else if outcome.done.iter().any(|op| matches!(op.kind, Kind::Disable | Kind::Uninstall)) {
+                        ui.label(fr_en("Pas besoin de redémarrer tout de suite. Fais-le avant le lot suivant, pour vérifier que tout repart bien.", "No need to reboot right away. Do it before the next batch, to check that everything still starts."));
+                    }
+                    if !by_hand.is_empty() {
+                        ui.label(fr_en("La copie de l'APK est toujours sur l'ordinateur. Elle peut être déposée sur le téléphone, pour l'installer à la main.", "The copy of the APK is still on the computer. It can be put on the phone, to be installed by hand."));
+                    }
+                    if !apps.is_empty() {
+                        ui.label(fr_en("Ce téléphone refuse l'installation par câble. Les APK peuvent être déposés dans ses téléchargements, pour les installer à la main.", "This phone refuses installation by cable. The APKs can be put in its downloads, to install by hand."));
+                    }
+                    ui.weak(tr!("Journal : {}", "Journal: {}", outcome.journal.display()));
+                    ui.add_space(6.0);
+                    let ready = result.since.elapsed() > Duration::from_secs(1);
+                    if !ready {
+                        ui.ctx().request_repaint_after(Duration::from_millis(200));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        cancel = ui.add_enabled(ready, egui::Button::new(fr_en("Fermer", "Close"))).clicked();
+                        if !apps.is_empty() && ui.add_enabled(ready && !busy, egui::Button::new(fr_en("Copier sur le téléphone", "Copy to the phone"))).on_hover_text(send_hint()).clicked() {
+                            send_apps = true;
+                        }
+                        if !by_hand.is_empty() && ui.add_enabled(ready && !busy, egui::Button::new(send_label())).on_hover_text(send_hint()).clicked() {
+                            send = Some(by_hand.clone());
+                        }
+                        if same_phone && !outcome.uncopied.is_empty() && ui.add_enabled(ready && !busy, egui::Button::new(fr_en("Retirer sans copie…", "Remove without a copy…"))).on_hover_text(fr_en("montre d'abord un aperçu ; l'outil ne pourra pas les remettre", "shows a preview first; this tool will not be able to restore them")).clicked() {
+                            bare = true;
+                        }
+                    });
+                }
+            }
+        });
+        if let Some(name) = typed_update {
+            if let Err(error) = self.controller.dispatch(Command::SetUnlockName(name)) {
+                self.error = Some(Self::controller_error(error));
+            }
+        }
+        let confirm_action = matches!(command.as_ref(), Some(Command::ConfirmAction));
+        if let Some(command) = command {
+            match self.controller.dispatch(command) {
+                Ok(()) => {
+                    if confirm_action {
+                        self.dialog = None;
+                        self.last = None;
+                    }
+                }
+                Err(error) => self.error = Some(Self::controller_error(error)),
+            }
+        }
+        if cancel {
+            if let Err(error) = self.controller.dispatch(Command::CancelActionPrompt) {
+                self.error = Some(Self::controller_error(error));
+            }
+        } else if send_apps {
+            let apps = last.as_ref().and_then(|_| self.apks.as_ref()).map(|apks| {
+                let outcome = &last.as_ref().unwrap().outcome;
+                let bad = |package: &str| outcome.refused.iter().any(|(op, error)| op.kind == Kind::Install && op.pkg == package && install::cable_refused(error));
+                apks.found.list.iter().filter(|candidate| bad(candidate.pkg())).cloned().collect()
+            }).unwrap_or_default();
+            if let Err(error) = self.controller.dispatch(Command::CancelActionPrompt) {
+                self.error = Some(Self::controller_error(error));
+            }
+            self.install(apps);
+        } else if let Some(saved) = send {
+            if let Err(error) = self.controller.dispatch(Command::CancelActionPrompt) {
+                self.error = Some(Self::controller_error(error));
+            }
+            self.send(saved);
+        } else if bare {
+            if let Err(error) = self.controller.dispatch(Command::PrepareUncopiedRemoval) {
+                self.error = Some(Self::controller_error(error));
+            }
+        }
+        true
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.action_dialog(ctx) {
+            return;
+        }
         let Some(mut dlg) = self.dialog.take() else { return };
         let mut close = false;
-        let mut next: Option<Vec<Op>> = None;
-        let mut unlock: Option<Op> = None;
-        let mut bare: Option<Vec<Op>> = None;
         let mut send: Option<Vec<apk::Saved>> = None;
         let mut reread = false;
         // installations refusées par câble : l'APK est toujours dans le dossier
@@ -1319,86 +1476,18 @@ impl App {
         };
         let mut send_apps = false;
         let busy = self.busy();
+        let report = self.report();
         // remises refusées dont l'APK est ici : il reste l'installation à la main
-        let by_hand: Vec<apk::Saved> = match (&dlg, &self.last, &self.done) {
+        let by_hand: Vec<apk::Saved> = match (&dlg, &self.last, report.as_deref()) {
             (Dialog::Finished { .. }, Some((o, _)), Some(d)) => {
                 let bad = |p: &str| o.refused.iter().any(|(x, _)| x.kind == Kind::Restore && x.pkg == p) && d.report.get(p).is_some_and(|i| i.state == State::Removed);
                 if o.refused.iter().any(|(x, _)| x.kind == Kind::Restore) { apk::saved(&d.folder).into_iter().filter(|s| bad(&s.pkg)).collect() } else { Vec::new() }
             }
             _ => Vec::new(),
         };
-        let item = |p: &str| self.done.as_ref().and_then(|d| d.report.get(p));
-        let system = |p: &str| item(p).is_none_or(|i| i.system);
-        let removed = |p: &str| item(p).is_some_and(|i| i.state == State::Removed);
-        let xiaomi = self.xiaomi();
-        let note = |o: &Op| {
-            let Some(i) = self.done.as_ref().and_then(|d| d.report.get(&o.pkg)) else { return (String::new(), ORANGE) };
-            match i.risk() {
-                _ if o.kind == Kind::Restore => (i.restore_note().unwrap_or_default().to_string(), ORANGE),
-                Risk::Danger(t) => (tr!("{t} Le téléphone peut ne plus démarrer.", "{t} The phone may no longer start."), RED),
-                _ if o.bare => (fr_en("sans copie : l'outil ne pourra pas la remettre", "without a copy: this tool will not be able to restore it").into(), RED),
-                Risk::Warn(t) => (t, ORANGE),
-                Risk::Note(_) | Risk::None => (String::new(), ORANGE),
-            }
-        };
         egui::Modal::new(egui::Id::unique("dialogue")).show(ctx, |ui| {
             ui.set_width(620.0);
             match &mut dlg {
-                Dialog::Confirm { ops, first, saved, wipe } => {
-                    ui.heading(tr!("Aperçu : {} action(s)", "Preview: {} action(s)", ops.len()));
-                    ui.add_space(4.0);
-                    op_list(ui, false, ops.iter().map(|o| { let (t, c) = note(o); (o, t, c) }));
-                    if ops.iter().any(|o| o.forced && o.kind != Kind::Restore) {
-                        ui.label(fr_en("Noté dans un journal. Réversible seulement tant que le téléphone démarre.", "Written to a journal. Reversible only as long as the phone starts."));
-                    } else if ops.iter().any(|o| o.bare) || *wipe {
-                        ui.label(fr_en("Noté dans un journal, mais pas entièrement réversible.", "Written to a journal, but not fully reversible."));
-                    } else if ops.iter().any(|o| o.kind != Kind::Restore) {
-                        ui.label(fr_en("Tout est réversible, et noté dans un journal.", "Everything is reversible, and written to a journal."));
-                    }
-                    let plain = |k: Kind| ops.iter().filter(|o| o.kind == k && !system(&o.pkg)).count();
-                    if plain(Kind::Uninstall) > 0 {
-                        if ops.iter().any(|o| !o.bare && o.kind == Kind::Uninstall && !system(&o.pkg)) {
-                            ui.label(tr!("{} appli(s) ordinaire(s) à retirer : leur APK est d'abord copié sur l'ordinateur. Si la copie échoue, l'appli reste en place.", "{} ordinary app(s) to remove: the APK is first copied to the computer. If the copy fails, the app stays in place.", plain(Kind::Uninstall)));
-                            if xiaomi {
-                                ui.weak(fr_en("Pour les remettre, un Xiaomi demandera l'option « Installer via USB », qui exige une carte SIM et un compte Mi.", "To restore them, a Xiaomi phone will require the “Install via USB” option, which needs a SIM card and a Mi account."));
-                            }
-                        }
-                        ui.checkbox(wipe, fr_en("Effacer aussi leurs données (définitif)", "Also erase their data (for good)"));
-                    }
-                    if ops.iter().any(|o| o.kind == Kind::Restore && removed(&o.pkg) && !system(&o.pkg)) {
-                        ui.label(fr_en("Garde l'écran du téléphone allumé : il peut demander d'accepter l'installation.", "Keep the phone's screen on: it may ask you to accept the installation."));
-                    }
-                    if *first {
-                        ui.checkbox(saved, fr_en("Photos, contacts et messages de ce téléphone sont sauvegardés", "The photos, contacts and messages of this phone are backed up"));
-                    }
-                    if ops.iter().any(|o| o.kind == Kind::Disable) && !self.done.as_ref().is_some_and(|d| d.report.locked) {
-                        ui.weak(fr_en("Si le téléphone interdit de désactiver une appli du système, elle sera retirée à la place.", "If the phone forbids disabling a system app, it will be removed instead."));
-                    }
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(*saved || !*first, egui::Button::new(fr_en("Appliquer", "Apply"))).clicked() {
-                            next = Some(ops.iter().map(|o| Op { wipe: *wipe && !system(&o.pkg), ..o.clone() }).collect());
-                        }
-                        close = ui.button(fr_en("Annuler", "Cancel")).clicked();
-                    });
-                }
-                Dialog::Unlock { op, why, typed } => {
-                    ui.heading(fr_en("Appli dangereuse", "Dangerous app"));
-                    ui.label(RichText::new(&op.pkg).strong());
-                    warn(ui, RED, why);
-                    ui.label(fr_en("Si le téléphone ne démarre plus, l'annulation risque d'être impossible : il ne resterait que la réinitialisation, qui efface tout.", "If the phone no longer starts, undoing may be impossible: only a factory reset would remain, and it erases everything."));
-                    ui.label(fr_en("Elle s'applique seule, suivie d'un redémarrage. C'est toi qui décides.", "It is applied alone, followed by a reboot. It is your call."));
-                    ui.add_space(6.0);
-                    ui.label(fr_en("Pour la déverrouiller, retape son nom :", "To unlock it, type its name:"));
-                    ui.add(egui::TextEdit::singleline(typed).desired_width(f32::INFINITY)).request_focus();
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(typed.trim() == op.pkg, egui::Button::new(fr_en("Déverrouiller", "Unlock"))).clicked() {
-                            unlock = Some(op.clone());
-                        }
-                        close = ui.button(fr_en("Annuler", "Cancel")).clicked();
-                    });
-                }
                 Dialog::Running { ops, n, lines, step, stop } => {
                     ui.heading(fr_en("Application en cours", "Working"));
                     ui.weak(if *n == 0 { fr_en("Vérification du téléphone avant d'agir… Laisser le câble branché.", "Checking the phone before acting… Leave the cable plugged in.") } else { fr_en("Laisser le câble branché.", "Leave the cable plugged in.") });
@@ -1483,36 +1572,25 @@ impl App {
                         if !by_hand.is_empty() && ui.add_enabled(ready && !busy, egui::Button::new(send_label())).on_hover_text(send_hint()).clicked() {
                             send = Some(by_hand.clone());
                         }
-                        if !o.uncopied.is_empty() && ui.add_enabled(ready, egui::Button::new(fr_en("Retirer sans copie…", "Remove without a copy…"))).on_hover_text(fr_en("montre d'abord un aperçu ; l'outil ne pourra pas les remettre", "shows a preview first; this tool will not be able to restore them")).clicked() {
-                            bare = Some(o.uncopied.iter().map(|o| Op { bare: true, ..o.clone() }).collect());
-                        }
                     });
                 }
             }
         });
-        if let Some(ops) = next {
-            self.apply(ops);
-        } else if send_apps {
+        if send_apps {
             self.send_apps(apps);
         } else if let Some(l) = send {
             self.send(l);
-        } else if let Some(ops) = bare {
-            self.dialog = Some(Dialog::Confirm { ops, first: false, saved: false, wipe: false });
-        } else if let Some(o) = unlock {
-            // une appli dangereuse part seule : les autres restent dans la liste, décochées
-            self.plan.values_mut().for_each(|a| a.on = false);
-            self.plan.insert(o.pkg, Planned { kind: o.kind, on: true, forced: true });
         } else if !close {
             self.dialog = Some(dlg);
         }
-        if reread && let Some(s) = self.done.as_ref().and_then(|d| d.phone.as_ref()).map(|p| p.serial.clone()) {
+        if reread && let Some(s) = self.report().and_then(|d| d.phone.as_ref().map(|p| p.serial.clone())) {
             self.open(&s);
         }
     }
 
     /// ↑ ↓ : appli précédente ou suivante (sauf pendant la saisie du filtre).
     fn keys(&mut self, ctx: &egui::Context, d: &Done, rows: &[Row]) {
-        if self.typing || self.dialog.is_some() || self.show_apks {
+        if self.typing || self.dialog.is_some() || self.controller.state().actions().prompt().is_some() || self.show_apks {
             return;
         }
         let step = ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) as i32 - i.key_pressed(egui::Key::ArrowUp) as i32);
@@ -1540,25 +1618,24 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll(ui.ctx());
         egui::Panel::top("haut").show(ui, |ui| self.top(ui));
-        // sorti de `self` le temps de l'affichage : pas de copie du rapport à chaque image
-        if let Some(d) = self.done.take() {
-            egui::Panel::bottom("bas").show(ui, |ui| self.bottom(ui, &d));
+        let report = self.report();
+        if let Some(d) = report.as_deref() {
+            egui::Panel::bottom("bas").show(ui, |ui| self.bottom(ui, d));
             let rows = self.rows(&d.report);
-            self.keys(ui.ctx(), &d, &rows);
-            egui::Panel::left("liste").resizable(true).default_size(580.0).show(ui, |ui| self.list(ui, &d, &rows));
+            self.keys(ui.ctx(), d, &rows);
+            egui::Panel::left("liste").resizable(true).default_size(580.0).show(ui, |ui| self.list(ui, d, &rows));
             // part de hauteur réglable à la souris, gardée quand la fenêtre change et au lancement suivant
             let h = ui.available_height();
-            let got = egui::Panel::bottom(egui::Id::unique(("actions", h as i32))).resizable(true).default_size(h * self.split).min_size(150.0).show(ui, |ui| self.actions(ui, &d)).response.rect.height();
+            let got = egui::Panel::bottom(egui::Id::unique(("actions", h as i32))).resizable(true).default_size(h * self.split).min_size(150.0).show(ui, |ui| self.actions(ui, d)).response.rect.height();
             self.follow_split(ui, got / h);
-            egui::CentralPanel::default().show(ui, |ui| self.detail(ui, &d));
-            self.done = Some(d);
+            egui::CentralPanel::default().show(ui, |ui| self.detail(ui, d));
         } else {
             egui::CentralPanel::default().show(ui, |ui| self.welcome(ui));
         }
         if let Some((p, k)) = self.ask_keep.take() {
             self.keep(&p, k);
         }
-        if let (Some(p), Some(d)) = (self.ask_send.take(), &self.done) {
+        if let (Some(p), Some(d)) = (self.ask_send.take(), self.report()) {
             self.send(apk::saved(&d.folder).into_iter().filter(|s| s.pkg == p).collect());
         }
         let ctx = ui.ctx().clone();
@@ -1581,24 +1658,6 @@ fn color(i: &Item, text: Color32, weak: Color32) -> Color32 {
     }
 }
 
-/// Ce que l'on peut faire d'une appli, dans l'ordre à proposer.
-fn kinds(r: &Report, i: &Item) -> Vec<Kind> {
-    match i.state {
-        State::Active if r.best(i) == Kind::Uninstall => vec![Kind::Uninstall],
-        State::Active => vec![Kind::Disable, Kind::Uninstall],
-        State::Disabled => vec![Kind::Restore, Kind::Uninstall],
-        State::Removed => vec![Kind::Restore],
-    }
-}
-
-fn allowed(i: &Item, k: Kind) -> Result<(), String> {
-    match k {
-        Kind::Disable => i.can_disable(),
-        Kind::Uninstall => i.can_uninstall(),
-        Kind::Restore => i.can_restore(),
-        Kind::Install => Err(fr_en("ne s'installe pas d'ici", "cannot be installed from here").into()),
-    }
-}
 
 fn warn(ui: &mut egui::Ui, c: Color32, t: &str) {
     ui.add(egui::Label::new(RichText::new(t).color(c)).wrap());

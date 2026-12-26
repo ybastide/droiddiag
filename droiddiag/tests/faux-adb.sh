@@ -71,6 +71,7 @@ case "$1 $2" in
   "sha256sum "*) sha256sum "$D/apks$2" | sed "s# .*#  $2#" ;;
   "pm disable-user")
     grep -qxF "$last" "$D/refuse" && { echo "java.lang.SecurityException: Cannot disable system packages." >&2; exit 255; }
+    [ -f "$D/slow-disable" ] && { touch "$D/slow-disable-active"; sleep 1; rm -f "$D/slow-disable-active"; }
     echo "$last" >> "$D/disabled"; echo "Package $last new state: disabled-user"
     [ -f "$D/lose-after" ] && grep -qxF "$last" "$D/lose-after" && touch "$D/lost"; : ;;
   "pm enable") drop "$last" "$D/disabled"; echo "Package $last new state: enabled" ;;

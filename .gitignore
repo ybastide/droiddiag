@@ -1,4 +1,5 @@
 /target
+/.idea/
 # programmes compilés : à joindre à une « release », pas au dépôt
 /windows
 # données d'un téléphone (numéro de série, liste des applis) : ne jamais publier
