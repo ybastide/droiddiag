@@ -1,5 +1,5 @@
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Default)]
@@ -47,15 +47,35 @@ impl<T> Default for Jobs<T> {
 
 impl<T> Jobs<T> {
     pub fn with_coordinator(coordinator: JobCoordinator) -> Self {
-        Self { job: None, coordinator, terminal: None }
+        Self {
+            job: None,
+            coordinator,
+            terminal: None,
+        }
     }
 
     fn current(&self) -> bool {
-        self.job.as_ref().is_some_and(|job| self.coordinator.0.lock().unwrap().active.as_ref().is_some_and(|active| active.id == job.id))
+        self.job.as_ref().is_some_and(|job| {
+            self.coordinator
+                .0
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .is_some_and(|active| active.id == job.id)
+        })
     }
 
     fn finished(&self) -> bool {
-        self.job.as_ref().is_some_and(|job| self.coordinator.0.lock().unwrap().active.as_ref().is_some_and(|active| active.id == job.id && active.finished))
+        self.job.as_ref().is_some_and(|job| {
+            self.coordinator
+                .0
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .is_some_and(|active| active.id == job.id && active.finished)
+        })
     }
 }
 
@@ -77,15 +97,32 @@ impl<T> Drop for Jobs<T> {
 }
 
 impl<T: Send + 'static> Jobs<T> {
-    pub fn start(&mut self, quiet: bool, label: &str, work: impl FnOnce(Sender<T>) + Send + 'static) -> bool {
+    pub fn start(
+        &mut self,
+        quiet: bool,
+        label: &str,
+        work: impl FnOnce(Sender<T>) + Send + 'static,
+    ) -> bool {
         let id = {
             let mut coordinator = self.coordinator.0.lock().unwrap();
-            if coordinator.active.as_ref().is_some_and(|active| !active.quiet) {
+            if coordinator
+                .active
+                .as_ref()
+                .is_some_and(|active| !active.quiet)
+            {
                 return false;
             }
-            coordinator.next = coordinator.next.checked_add(1).expect("job identifier exhausted");
+            coordinator.next = coordinator
+                .next
+                .checked_add(1)
+                .expect("job identifier exhausted");
             let id = coordinator.next;
-            coordinator.active = Some(Active { id, quiet, finished: false, abandoned: false });
+            coordinator.active = Some(Active {
+                id,
+                quiet,
+                finished: false,
+                abandoned: false,
+            });
             id
         };
         let (tx, rx) = channel();
@@ -109,17 +146,32 @@ impl<T: Send + 'static> Jobs<T> {
             let _completion = Completion(coordinator, id);
             work(tx);
         });
-        self.job = Some(Job { id, quiet, label: label.into(), started: Instant::now(), rx });
+        self.job = Some(Job {
+            id,
+            quiet,
+            label: label.into(),
+            started: Instant::now(),
+            rx,
+        });
         self.terminal = None;
         true
     }
 
     pub fn busy(&self) -> bool {
-        self.coordinator.0.lock().unwrap().active.as_ref().is_some_and(|active| !active.quiet)
+        self.coordinator
+            .0
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .is_some_and(|active| !active.quiet)
     }
 
     pub fn poll(&self) -> Option<Result<T, TryRecvError>> {
-        self.job.as_ref().filter(|_| self.current()).map(|job| job.rx.try_recv())
+        self.job
+            .as_ref()
+            .filter(|_| self.current())
+            .map(|job| job.rx.try_recv())
     }
 
     pub fn poll_event(&mut self) -> JobPoll<T> {
@@ -168,7 +220,11 @@ impl<T: Send + 'static> Jobs<T> {
     pub fn finish(&mut self) {
         if let Some(job) = &self.job {
             let mut coordinator = self.coordinator.0.lock().unwrap();
-            if coordinator.active.as_ref().is_some_and(|active| active.id == job.id) {
+            if coordinator
+                .active
+                .as_ref()
+                .is_some_and(|active| active.id == job.id)
+            {
                 coordinator.active = None;
             }
         }
@@ -178,7 +234,10 @@ impl<T: Send + 'static> Jobs<T> {
 
     pub fn retire_quiet(&mut self) -> bool {
         let mut coordinator = self.coordinator.0.lock().unwrap();
-        let quiet = coordinator.active.as_ref().is_some_and(|active| active.quiet);
+        let quiet = coordinator
+            .active
+            .as_ref()
+            .is_some_and(|active| active.quiet);
         if quiet {
             coordinator.active = None;
             if self.job.as_ref().is_some_and(|job| job.quiet) {
@@ -205,6 +264,9 @@ impl<T: Send + 'static> Jobs<T> {
     }
 
     pub fn visible_label(&self, delay: Duration) -> Option<&str> {
-        self.job.as_ref().filter(|job| self.current() && !job.quiet && job.started.elapsed() > delay).map(|job| job.label.as_str())
+        self.job
+            .as_ref()
+            .filter(|job| self.current() && !job.quiet && job.started.elapsed() > delay)
+            .map(|job| job.label.as_str())
     }
 }

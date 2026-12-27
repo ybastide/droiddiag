@@ -9,3 +9,23 @@ license = "GPL-3.0-or-later"
 eframe = "0.38.1"
 droiddiag = { version = "0.12.1", path = "../droiddiag" }
 rfd = "0.18.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk4 = { version = "0.10.1", optional = true }
+
+[features]
+appkit = []
+gtk = ["dep:gtk4"]
+
+[[bin]]
+name = "droiddiag-gui-appkit"
+path = "src/appkit_main.rs"
+required-features = ["appkit"]
+
+[[bin]]
+name = "droiddiag-gui-gtk"
+path = "src/gtk_main.rs"
+required-features = ["gtk"]
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.15.0"

@@ -36,9 +36,15 @@ jobs:
             fi
           done
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig-dev dpkg-dev
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig-dev dpkg-dev libgtk-4-dev xvfb xauth
       - name: Essais, dont ceux du faux téléphone
         run: cargo test --locked
+      - name: Tests de l'interface GTK
+        env:
+          GSK_RENDERER: cairo
+        run: xvfb-run -a cargo test --locked -p droiddiag-gui --features gtk
+      - name: Compilation de l'exécutable GTK
+        run: cargo build --locked -p droiddiag-gui --features gtk --bin droiddiag-gui-gtk
       - run: cargo build --release --locked
       - run: bash outils/faire-deb.sh livraison
       - name: Les paquets s'installent

@@ -19,6 +19,7 @@ case "$3" in
     [ -f "$D/slow-pull" ] && { printf x > "$5"; sleep 30; }
     cp "$D/apks$4" "$5"; [ -f "$D/bad-pull" ] && echo abime >> "$5"; exit 0 ;;
   push) [ -f "$D/no-push" ] && exit 1
+    [ -f "$D/slow-push-short" ] && { touch "$D/slow-push-active"; sleep 1; rm -f "$D/slow-push-active"; }
     [ -f "$D/slow-push" ] && { printf x > "$D/apks$5"; sleep 30; }
     cp "$4" "$D/apks$5"; [ -f "$D/bad-push" ] && echo abime >> "$D/apks$5"; exit 0 ;;
   install|install-multiple)

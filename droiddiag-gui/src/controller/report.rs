@@ -45,7 +45,10 @@ impl Reports {
 
     pub fn prepare_phone(&mut self, serial: &str) -> bool {
         if self.state.as_ref().is_some_and(|report| {
-            report.phone.as_ref().is_none_or(|phone| phone.serial != serial)
+            report
+                .phone
+                .as_ref()
+                .is_none_or(|phone| phone.serial != serial)
         }) {
             self.clear();
             true
@@ -59,27 +62,52 @@ impl Reports {
             let phone = state.phone.clone();
             let folder = state.folder.clone();
             let choices = state.choices.clone();
-            let report = analyse(state.report.snap.clone(), rules, &choices).with_folder(&folder, rules);
-            let undo = phone.as_ref().and_then(|p| action::last_undo(&folder, &p.serial, &report));
-            self.state = Some(Arc::new(LoadedReport { phone, folder, choices, report, undo }));
+            let report =
+                analyse(state.report.snap.clone(), rules, &choices).with_folder(&folder, rules);
+            let undo = phone
+                .as_ref()
+                .and_then(|p| action::last_undo(&folder, &p.serial, &report));
+            self.state = Some(Arc::new(LoadedReport {
+                phone,
+                folder,
+                choices,
+                report,
+                undo,
+            }));
         }
     }
 
-
     pub fn set_keep(&mut self, rules: &Rules, pkg: &str, keep: bool) -> Result<(), String> {
-        let state = self.state.as_deref().ok_or_else(|| "no report loaded".to_string())?;
+        let state = self
+            .state
+            .as_deref()
+            .ok_or_else(|| "no report loaded".to_string())?;
         let mut choices = state.choices.clone();
         choices.set(pkg, keep);
         state.folder.save_choices(&choices)?;
         let phone = state.phone.clone();
         let folder = state.folder.clone();
-        let report = analyse(state.report.snap.clone(), rules, &choices).with_folder(&folder, rules);
-        let undo = phone.as_ref().and_then(|p| action::last_undo(&folder, &p.serial, &report));
-        self.state = Some(Arc::new(LoadedReport { phone, folder, choices, report, undo }));
+        let report =
+            analyse(state.report.snap.clone(), rules, &choices).with_folder(&folder, rules);
+        let undo = phone
+            .as_ref()
+            .and_then(|p| action::last_undo(&folder, &p.serial, &report));
+        self.state = Some(Arc::new(LoadedReport {
+            phone,
+            folder,
+            choices,
+            report,
+            undo,
+        }));
         Ok(())
     }
 
-    pub fn read_result(&mut self, store: &Store, rules: &Rules, result: Result<(Phone, Snapshot), String>) -> Result<bool, String> {
+    pub fn read_result(
+        &mut self,
+        store: &Store,
+        rules: &Rules,
+        result: Result<(Phone, Snapshot), String>,
+    ) -> Result<bool, String> {
         match result {
             Ok((phone, snapshot)) => self.show(store, rules, Some(phone), snapshot),
             Err(error) => {
@@ -89,7 +117,13 @@ impl Reports {
         }
     }
 
-    pub fn show(&mut self, store: &Store, rules: &Rules, phone: Option<Phone>, snapshot: Snapshot) -> Result<bool, String> {
+    pub fn show(
+        &mut self,
+        store: &Store,
+        rules: &Rules,
+        phone: Option<Phone>,
+        snapshot: Snapshot,
+    ) -> Result<bool, String> {
         let serial = phone.as_ref().map_or("", |p| p.serial.as_str());
         let (folder, choices, report) = match crate::build_report(store, rules, snapshot, serial) {
             Ok(result) => result,
@@ -98,9 +132,20 @@ impl Reports {
                 return Err(error);
             }
         };
-        let same = self.state.as_ref().is_some_and(|old| old.folder.dir == folder.dir);
-        let undo = phone.as_ref().and_then(|p| action::last_undo(&folder, &p.serial, &report));
-        self.state = Some(Arc::new(LoadedReport { phone, folder, choices, report, undo }));
+        let same = self
+            .state
+            .as_ref()
+            .is_some_and(|old| old.folder.dir == folder.dir);
+        let undo = phone
+            .as_ref()
+            .and_then(|p| action::last_undo(&folder, &p.serial, &report));
+        self.state = Some(Arc::new(LoadedReport {
+            phone,
+            folder,
+            choices,
+            report,
+            undo,
+        }));
         Ok(same)
     }
 }

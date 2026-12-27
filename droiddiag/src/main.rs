@@ -267,7 +267,7 @@ fn run() -> Result<(), String> {
     if a.update {
         say(fr_en("Téléchargement de la liste UAD-NG…", "Downloading the UAD-NG list…"));
         let r = uad::update(uad::URL, &place.base)?;
-        println!("{}", tr!("Liste du {} enregistrée : {} paquets.", "List of {} saved: {} packages.", uad::show_date(&r.date), r.len()));
+        println!("{}", tr!("Liste du {} enregistrée : {}.", "List of {} saved: {}.", uad::show_date(&r.date), lang::counted(r.len(), "paquet", "paquets", "package", "packages")));
         return Ok(());
     }
     if let Some(all) = a.purge {
@@ -343,7 +343,7 @@ fn purge(place: &Store, all: bool, a: &Args) -> Result<(), String> {
         return Ok(());
     }
     for (f, n) in &l {
-        println!("{}", tr!("  {} : {n} fichier(s)", "  {}: {n} file(s)", f.dir.display()));
+        println!("{}", tr!("  {} : {}", "  {}: {}", f.dir.display(), lang::counted(*n, "fichier", "fichiers", "file", "files")));
     }
     if all {
         println!("{}", tr!("--undo ne pourra plus rien annuler ; --restore PAQUET marchera toujours.", "--undo will have nothing left to undo; --restore PACKAGE will still work."));
@@ -390,7 +390,7 @@ fn act(phone: Option<&Phone>, r: &Report, folder: &Folder, ops: &[Op], a: &Args)
             _ => {}
         }
     }
-    println!("{}", tr!("\n{} appli(s).", "\n{} app(s).", ops.len()));
+    println!("{}", tr!("\n{}.", "\n{}.", lang::counted(ops.len(), "appli", "applis", "app", "apps")));
     let plain = |o: &&Op| o.kind == Kind::Uninstall && r.get(&o.pkg).is_some_and(|i| !i.system);
     if let Some(o) = ops.iter().find(plain) {
         println!("{}", if o.bare { fr_en("[!] Sans copie de l'APK : l'outil ne pourra pas la remettre.", "[!] Without a copy of the APK: this tool will not be able to restore it.") } else { fr_en("L'APK des applis ordinaires sera copié sur l'ordinateur avant leur retrait.", "The APK of ordinary apps will be copied to the computer before they are removed.") });
@@ -465,7 +465,7 @@ fn install(phone: &Phone, snap: &Snapshot, folder: &Folder, path: &std::path::Pa
         println!("{}", tr!("\nRien à installer.", "\nNothing to install."));
         return Ok(());
     }
-    println!("{}", tr!("\n{} appli(s) à installer. Garder l'écran du téléphone allumé : il peut demander d'accepter.", "\n{} app(s) to install. Keep the phone's screen on: it may ask you to accept.", l.len()));
+    println!("{}", tr!("\n{} à installer. Garder l'écran du téléphone allumé : il peut demander d'accepter.", "\n{} to install. Keep the phone's screen on: it may ask you to accept.", lang::counted(l.len(), "appli", "applis", "app", "apps")));
     if a.dry {
         println!("{}", tr!("Essai à blanc : rien n'a été modifié.", "Dry run: nothing was changed."));
         return Ok(());
@@ -526,7 +526,7 @@ fn send(phone: &Phone, snap: &Snapshot, folder: &Folder, what: &str) -> Result<(
             }
         }
     }
-    if bad > 0 { Err(tr!("{bad} copie(s) en échec", "{bad} failed copy(ies)")) } else { Ok(()) }
+    if bad > 0 { Err(tr!("{} en échec", "{} failed", lang::counted(bad, "copie", "copies", "copy", "copies"))) } else { Ok(()) }
 }
 
 fn confirm(word: &str) -> Result<bool, String> {

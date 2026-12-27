@@ -1,6 +1,6 @@
 //! Modifie le téléphone. Tout est réversible, vérifié après coup, et noté dans un
 //! journal avant même d'agir.
-use crate::lang::{english, fr_en};
+use crate::lang::{counted, fr_en};
 use crate::tr;
 use crate::adb::Phone;
 use crate::apk;
@@ -59,17 +59,26 @@ impl Op {
     }
 }
 
-/// « 10 désactivées, 8 retirées, aucun échec ».
+/// « 10 applis désactivées, 8 retirées, aucun échec ».
 pub fn count_text(o: &Outcome) -> String {
     let words = [
-        (Kind::Disable, fr_en("désactivée", "disabled")),
-        (Kind::Uninstall, fr_en("retirée", "removed")),
-        (Kind::Restore, fr_en("remise", "restored")),
-        (Kind::Install, fr_en("installée", "installed")),
+        (Kind::Disable, "appli désactivée", "applis désactivées", "app disabled", "apps disabled"),
+        (Kind::Uninstall, "appli retirée", "applis retirées", "app removed", "apps removed"),
+        (Kind::Restore, "appli remise", "applis remises", "app restored", "apps restored"),
+        (Kind::Install, "appli installée", "applis installées", "app installed", "apps installed"),
     ];
-    let plural = |n: usize, w: &str| format!("{n} {w}{}", if n > 1 { "s" } else { "" });
-    let mut l: Vec<String> = words.iter().map(|(k, w)| (o.done.iter().filter(|d| d.kind == *k).count(), w)).filter(|(n, _)| *n > 0).map(|(n, w)| if english() { format!("{n} {w}") } else { plural(n, w) }).collect();
-    l.push(if o.refused.is_empty() { fr_en("aucun échec", "no failure").into() } else { plural(o.refused.len(), fr_en("échec", "failure")) });
+    let mut l: Vec<String> = words
+        .iter()
+        .filter_map(|(kind, fr_one, fr_many, en_one, en_many)| {
+            let count = o.done.iter().filter(|done| done.kind == *kind).count();
+            (count > 0).then(|| counted(count, fr_one, fr_many, en_one, en_many))
+        })
+        .collect();
+    l.push(if o.refused.is_empty() {
+        fr_en("aucun échec", "no failures").into()
+    } else {
+        counted(o.refused.len(), "échec", "échecs", "failure", "failures")
+    });
     l.join(", ")
 }
 

@@ -222,7 +222,7 @@ fn refus_puis_retrait_automatique() {
     let ops = select(&r, "lot1", Kind::Disable, false).unwrap();
     let mut seen = Vec::new();
     let o = apply(&f.phone(), &r, &d, &ops, true, &GO, &mut |e| if let Event::End { op, result } = e { seen.push((op.kind, result.is_ok())) }).unwrap();
-    assert_eq!(count_text(&o), "1 désactivée, 2 retirées, aucun échec");
+    assert_eq!(count_text(&o), "1 appli désactivée, 2 applis retirées, aucun échec");
     assert_eq!(seen, [(Kind::Uninstall, true), (Kind::Uninstall, true), (Kind::Disable, true)]);
     // un seul essai refusé : la suite va droit au retrait
     assert_eq!(f.log().matches("disable-user --user 0 com.miui").count(), 1);
@@ -230,7 +230,7 @@ fn refus_puis_retrait_automatique() {
     let (r, _) = f.read("");
     let back = undo(&o.journal, "ABCD1234", &r).unwrap();
     assert_eq!(back.len(), 3);
-    assert_eq!(count_text(&apply(&f.phone(), &r, &d, &back, true, &GO, &mut |_| {}).unwrap()), "3 remises, aucun échec");
+    assert_eq!(count_text(&apply(&f.phone(), &r, &d, &back, true, &GO, &mut |_| {}).unwrap()), "3 applis remises, aucun échec");
 }
 
 #[test]

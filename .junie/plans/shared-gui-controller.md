@@ -68,14 +68,14 @@ The controller owns prepared actions and enforces every action confirmation befo
 - Route the existing action widgets through those transitions; revalidate before execution and reject stale confirmations or conflicting jobs.
 - Test denied and confirmed paths, dangerous isolation, cancellation, per-app results and reread, including assertions that rejected requests never mutate the fake phone.
 
-### * Step 3: Move APK workflows and worker progress
+### ✓ Step 3: Move APK workflows and worker progress
 APK scans, saved selections, installation and copy-to-phone flows run through the controller.
 
 - Extract APK folder state, selection retention, scanning, installation and send workflows; leave folder picking to the GUI adapter.
 - Preserve progress events, cooperative stopping, failure details and post-operation reread behavior using the shared job lifecycle.
 - Test unchanged and missing candidates, saved selections, install/copy failures, busy rejection and stop behavior.
 
-###   Step 4: Move settings and complete parity validation
+### ✓ Step 4: Move settings and complete parity validation
 Settings operations and the retained GUI use the shared controller without duplicating safety decisions.
 
 - Extract language changes, UAD updates, journal and APK-copy cleanup decisions and persistence; keep platform folder opening and visual layout in the adapter.
