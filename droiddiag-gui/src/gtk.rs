@@ -506,11 +506,8 @@ impl GtkUi {
     }
 
     fn schedule_refresh(ui: &Rc<RefCell<Self>>) {
-        let weak: Weak<RefCell<Self>> = Rc::downgrade(ui);
+        let ui = ui.clone();
         gtk4::glib::timeout_add_local(Duration::from_millis(150), move || {
-            let Some(ui) = weak.upgrade() else {
-                return gtk4::glib::ControlFlow::Break;
-            };
             let mut view = ui.borrow_mut();
             if !view.window.is_visible() {
                 return gtk4::glib::ControlFlow::Break;
@@ -1628,30 +1625,43 @@ mod tests {
     }
 
     #[test]
-    fn gtk_window_builds_with_an_idle_controller() {
+    fn gtk_window_keeps_ui_alive_until_close_and_polls_controller() {
         gtk4::init().expect("GTK must initialize with a display");
         let application = Application::builder()
             .application_id("org.droiddiag.gui.test")
             .build();
+        let _hold = application.hold();
         let data_dir =
             std::env::temp_dir().join(format!("droiddiag-gtk-window-{}", std::process::id()));
+        let adb = droiddiag::adb::Adb::find(Some(
+            std::env::temp_dir().join(format!("droiddiag-gtk-missing-adb-{}", std::process::id())),
+        ));
         let controller = crate::controller::Controller::new(
-            droiddiag::adb::Adb::find(None),
+            adb,
             droiddiag::store::Store::new(Some(data_dir.clone())),
             droiddiag::rules::Rules::builtin(),
             false,
         );
-        let native = NativeApp::from_controller(controller, data_dir);
-        let native = Rc::new(RefCell::new(Some(native)));
-        let native_for_activate = native.clone();
-
-        let rendered = Rc::new(Cell::new(false));
-        let rendered_on_activate = rendered.clone();
+        let controller = Rc::new(RefCell::new(Some(controller)));
+        let controller_for_activate = controller.clone();
+        let data_dir_for_activate = data_dir.clone();
+        let ui = Rc::new(RefCell::new(None));
+        let ui_for_activate = ui.clone();
+        let ui_survived_activation = Rc::new(Cell::new(false));
+        let ui_survived_for_check = ui_survived_activation.clone();
+        let controller_polled = Rc::new(Cell::new(false));
+        let controller_polled_for_check = controller_polled.clone();
+        let control_worked = Rc::new(Cell::new(false));
+        let control_worked_for_check = control_worked.clone();
+        let ui_released = Rc::new(Cell::new(false));
+        let ui_released_for_check = ui_released.clone();
         application.connect_activate(move |application| {
-            let native = native_for_activate
+            let controller = controller_for_activate
                 .borrow_mut()
                 .take()
                 .expect("test application activates once");
+            let mut native = NativeApp::from_controller(controller, data_dir_for_activate.clone());
+            native.action(native::DISCOVER, 0, 0, String::new());
             let ui = Rc::new(RefCell::new(GtkUi::with_native(application, native)));
             GtkUi::connect(&ui);
             ui.borrow_mut().refresh();
@@ -1666,17 +1676,73 @@ mod tests {
             buffer.select_range(&start, &end);
             assert!(!set_text_buffer_if_changed(&buffer, "selectable advice"));
             assert!(buffer.selection_bounds().is_some());
-            let scope = view.scope.clone();
             drop(view);
+            ui_for_activate.replace(Some(Rc::downgrade(&ui)));
+            GtkUi::schedule_refresh(&ui);
+        });
+
+        let application_for_check = application.clone();
+        let ui_for_check = ui.clone();
+        gtk4::glib::timeout_add_local(Duration::from_millis(25), move || {
+            let Some(ui) = ui_for_check.borrow().as_ref().and_then(Weak::upgrade) else {
+                if ui_for_check.borrow().is_some() {
+                    application_for_check.quit();
+                    return gtk4::glib::ControlFlow::Break;
+                }
+                return gtk4::glib::ControlFlow::Continue;
+            };
+            ui_survived_for_check.set(true);
+            let model = ui.borrow().native.borrow_mut().model();
+            if text(model.values.error).is_empty() {
+                return gtk4::glib::ControlFlow::Continue;
+            }
+            controller_polled_for_check.set(true);
+            drop(model);
+            let (scope, window) = {
+                let view = ui.borrow();
+                (view.scope.clone(), view.window.clone())
+            };
             scope.set_active(Some(1));
-            let model = ui.borrow().native.borrow_mut().refresh_model();
-            assert_eq!(model.values.view, 1);
-            rendered_on_activate.set(true);
-            ui.borrow().window.close();
-            application.quit();
+            let model = ui.borrow().native.borrow_mut().model();
+            control_worked_for_check.set(model.values.view == 1);
+            drop(model);
+            window.close();
+            drop(ui);
+
+            let weak = ui_for_check
+                .borrow()
+                .as_ref()
+                .expect("activation stores the UI weak reference")
+                .clone();
+            let application = application_for_check.clone();
+            let ui_released = ui_released_for_check.clone();
+            gtk4::glib::timeout_add_local(Duration::from_millis(350), move || {
+                ui_released.set(weak.upgrade().is_none());
+                application.quit();
+                gtk4::glib::ControlFlow::Break
+            });
+            gtk4::glib::ControlFlow::Break
+        });
+
+        let application_for_timeout = application.clone();
+        gtk4::glib::timeout_add_local(Duration::from_secs(5), move || {
+            application_for_timeout.quit();
+            gtk4::glib::ControlFlow::Break
         });
         application.run_with_args(&["droiddiag-gui-test"]);
-        assert!(rendered.get());
+        assert!(
+            ui_survived_activation.get(),
+            "the UI must survive activation"
+        );
+        assert!(
+            controller_polled.get(),
+            "the refresh timer must poll the discovery job"
+        );
+        assert!(
+            control_worked.get(),
+            "user controls must still dispatch after activation"
+        );
+        assert!(ui_released.get(), "closing the window must release the UI");
     }
 
     #[test]
